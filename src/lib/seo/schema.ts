@@ -153,6 +153,7 @@ export function buildLocalBusinessSchema() {
       { "@type": "Continent", name: "Europe" },
     ],
     parentOrganization: { "@id": `${SITE_URL}/#organization` },
+    hasOfferCatalog: { "@id": `${SITE_URL}/#offercatalog` },
     knowsAbout: [
       "International Courier Services",
       "Domestic Courier Pan India",
@@ -342,7 +343,8 @@ export const DEFAULT_SERVICES_SCHEMA: ServiceSchemaItem[] = [
 export function buildServiceCatalogSchema(services: ServiceSchemaItem[] = DEFAULT_SERVICES_SCHEMA) {
   return {
     "@type": "OfferCatalog",
-    name: `${SITE_NAME} Courier Services`,
+    "@id": `${SITE_URL}/#offercatalog`,
+    name: "KSR Shipping Services – Courier Services",
     itemListElement: services.map((service, index) => ({
       "@type": "Offer",
       position: index + 1,

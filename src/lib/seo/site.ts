@@ -48,5 +48,5 @@ export const SITEMAP_IMAGES = [
 
 export function absoluteUrl(path: string): string {
   const normalized = path.startsWith("/") ? path : `/${path}`;
-  return `${SITE_URL}${normalized}`;
+  return `${SITE_URL}${encodeURI(normalized)}`;
 }
