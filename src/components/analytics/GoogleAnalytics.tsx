@@ -89,7 +89,7 @@ function classifyLinkEvent(rawHref: string): AnalyticsClickEventName | null {
 export function GoogleAnalytics() {
   const pathname = usePathname();
   const segment = useSelectedLayoutSegment();
-  const isAdmin = segment === "admin" || (pathname?.startsWith("/admin") ?? false);
+  const isAdmin = segment === "admin";
   const isFirstLoadRef = useRef(true);
 
   useEffect(() => {

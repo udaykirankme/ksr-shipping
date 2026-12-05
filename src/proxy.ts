@@ -33,13 +33,45 @@ function redirectClearingInvalidToken(
 }
 
 function rewriteToPath(targetPath: string, request: NextRequest): NextResponse {
-  const rewriteUrl = request.nextUrl.clone();
-  rewriteUrl.pathname = targetPath;
+  const rewriteUrl = new URL(targetPath, request.url);
+  rewriteUrl.search = request.nextUrl.search;
   return NextResponse.rewrite(rewriteUrl);
 }
 
+function normalizePathname(pathname: string): string {
+  let decoded = pathname;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    // Keep original pathname if percent-encoding is malformed
+  }
+  const collapsed = decoded.replace(/\/{2,}/g, '/');
+  return collapsed.length > 1 ? collapsed.replace(/\/+$/, '') || '/' : collapsed;
+}
+
+const VALID_ADMIN_DASHBOARD_PATH_RE =
+  /^\/admin\/dashboard(?:\/(?:messages|notifications)(?:\/[^/]+)?|\/(?:quotations|shipments)(?:\/(?:new|[^/]+))?|\/reports|\/settings)?$/;
+
 async function handleAdminSubdomain(request: NextRequest): Promise<NextResponse> {
-  const { pathname, search } = request.nextUrl;
+  const rawPath = request.nextUrl.pathname;
+  const pathname = normalizePathname(rawPath);
+  const { search } = request.nextUrl;
+
+  if (
+    pathname === '/api' ||
+    pathname.startsWith('/api/') ||
+    pathname.startsWith('/_next/') ||
+    pathname === '/health'
+  ) {
+    return NextResponse.next();
+  }
+
+  if (pathname === '/admin/not-found') {
+    return withNoIndex(
+      rawPath === '/admin/not-found' ? NextResponse.next() : rewriteToPath('/admin/not-found', request)
+    );
+  }
+
   const token = request.cookies.get('auth_token')?.value;
 
   if (pathname === '/robots.txt') {
@@ -55,7 +87,7 @@ async function handleAdminSubdomain(request: NextRequest): Promise<NextResponse>
     return NextResponse.redirect(`https://www.ksrshipping.com/track${search}`, 307);
   }
 
-  if (pathname === '/admin' || pathname === '/admin/') {
+  if (pathname === '/admin') {
     return withNoIndex(NextResponse.redirect(new URL('/', request.url)));
   }
 
@@ -81,7 +113,7 @@ async function handleAdminSubdomain(request: NextRequest): Promise<NextResponse>
     if (token && (await isValidToken(token))) {
       return withNoIndex(NextResponse.redirect(new URL('/', request.url)));
     }
-    const response = NextResponse.next();
+    const response = rawPath === '/admin/login' ? NextResponse.next() : rewriteToPath('/admin/login', request);
     if (token) {
       response.cookies.delete('auth_token');
     }
@@ -92,48 +124,27 @@ async function handleAdminSubdomain(request: NextRequest): Promise<NextResponse>
     if (!token || !(await isValidToken(token))) {
       return redirectClearingInvalidToken('/login', request, Boolean(token), true);
     }
+    if (!VALID_ADMIN_DASHBOARD_PATH_RE.test(pathname)) {
+      return withNoIndex(rewriteToPath('/admin/not-found', request));
+    }
+    if (rawPath !== pathname) {
+      return withNoIndex(rewriteToPath(pathname, request));
+    }
     return withNoIndex(NextResponse.next());
   }
 
-  return withNoIndex(
-    new NextResponse('Not Found', {
-      status: 404,
-      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-    })
-  );
+  return withNoIndex(rewriteToPath('/admin/not-found', request));
 }
 
 export default async function middleware(request: NextRequest) {
-  const hostHeader = request.headers.get('x-forwarded-host') ?? request.headers.get('host');
+  const hostHeader = request.headers.get('x-forwarded-host') || request.headers.get('host');
   if (isAdminHostname(hostHeader)) {
     return handleAdminSubdomain(request);
   }
 
-  const token = request.cookies.get('auth_token')?.value;
-  const isDashboard = request.nextUrl.pathname.startsWith('/admin/dashboard');
-  const isLogin = request.nextUrl.pathname === '/admin/login';
-  const isAdminRoot = request.nextUrl.pathname === '/admin';
-
-  if (isAdminRoot) {
-    return NextResponse.redirect(new URL('/admin/dashboard', request.url));
-  }
-
-  if (isDashboard) {
-    if (!token || !(await isValidToken(token))) {
-      return redirectClearingInvalidToken('/admin/login', request, Boolean(token));
-    }
-  }
-
-  if (isLogin) {
-    if (token && (await isValidToken(token))) {
-      return NextResponse.redirect(new URL('/admin/dashboard', request.url));
-    }
-
-    if (token) {
-      const response = NextResponse.next();
-      response.cookies.delete('auth_token');
-      return response;
-    }
+  const pathname = normalizePathname(request.nextUrl.pathname);
+  if (pathname === '/admin' || pathname.startsWith('/admin/')) {
+    return rewriteToPath('/__not_found__', request);
   }
 
   return NextResponse.next();
@@ -141,6 +152,6 @@ export default async function middleware(request: NextRequest) {
 
 export const config = {
   matcher: [
-    '/((?!api(?:/|$)|_next/static|_next/image|health$|sw\\.js$|manifest\\.webmanifest$|.*\\.(?:ico|png|jpg|jpeg|svg|webp|avif|gif|css|js|map|woff2?)$).*)',
+    '/((?!api(?:/|$)|_next/|health$|sw\\.js$|manifest\\.webmanifest$|.*\\.(?:ico|png|jpg|jpeg|svg|webp|avif|gif|css|js|map|woff2?|ttf|otf|eot)$).*)',
   ],
 };
