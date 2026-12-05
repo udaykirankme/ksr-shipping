@@ -9,6 +9,7 @@ import { Eye, EyeOff } from 'lucide-react';
 
 import { business } from '@/lib/config';
 import { authService } from '@/lib/auth-service';
+import { getAdminHomePath } from '@/lib/admin-host';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -57,7 +58,7 @@ export default function LoginPage() {
     try {
       await authService.login({ email, password, rememberMe: rememberMe.toString() });
       toast.success('Successfully logged in');
-      router.push('/admin/dashboard');
+      router.push(getAdminHomePath());
       router.refresh();
 
     } catch (err: unknown) {

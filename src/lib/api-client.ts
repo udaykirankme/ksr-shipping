@@ -1,3 +1,5 @@
+import { getAdminLoginPath } from './admin-host';
+
 export const API_HOST = '';
 
 export interface ApiFetchOptions extends RequestInit {
@@ -21,9 +23,9 @@ export async function apiFetch(input: RequestInfo | URL, init?: ApiFetchOptions)
   if (res.status === 401 && !init?.skipAuthRedirect) {
     if (typeof window !== 'undefined') {
       const currentPath = window.location.pathname;
-      if (currentPath !== '/admin/login') {
+      if (currentPath !== '/admin/login' && currentPath !== '/login') {
         document.cookie = 'auth_token=; Max-Age=0; path=/;';
-        window.location.href = '/admin/login';
+        window.location.href = getAdminLoginPath();
       }
     }
     throw new Error('Session expired. Please sign in again.');

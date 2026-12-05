@@ -1,4 +1,5 @@
 import { business } from '@/lib/config';
+import { isAdminBrowserHost } from '@/lib/admin-host';
 import { formatDateTime } from '@/lib/format';
 import { parseBusinessDateTime } from '@/lib/datetime';
 
@@ -11,8 +12,8 @@ export function normalizeWhatsAppPhone(phone: string): string {
 }
 
 function getTrackUrl(trackingId: string): string {
-  if (typeof window === 'undefined') {
-    return `/track?id=${trackingId}`;
+  if (typeof window === 'undefined' || isAdminBrowserHost()) {
+    return `${business.siteUrl.replace(/\/$/, '')}/track?id=${trackingId}`;
   }
   return `${window.location.origin}/track?id=${trackingId}`;
 }

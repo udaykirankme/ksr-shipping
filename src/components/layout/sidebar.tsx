@@ -6,6 +6,7 @@ import Image from "next/image";
 import { cn } from "@/lib/utils";
 import { business } from "@/lib/config";
 import { authService } from "@/lib/auth-service";
+import { getAdminLoginPath } from "@/lib/admin-host";
 import { notificationService } from "@/lib/notification-service";
 import { Button } from "@/components/ui/button";
 import {
@@ -69,7 +70,7 @@ function SidebarContent({
 }) {
   const renderLink = (item: NavItem) => {
     const isActive = item.href === '/admin/dashboard' 
-      ? pathname === item.href 
+      ? (pathname === item.href || pathname === '/') 
       : pathname.startsWith(item.href);
     
     let badgeCount = 0;
@@ -280,7 +281,7 @@ export function Sidebar({ mobileOpen = false, onMobileClose, desktopCollapsed = 
     setShowLogoutModal(false);
     onMobileClose?.();
     await authService.logout();
-    router.push("/admin/login");
+    router.push(getAdminLoginPath());
     router.refresh();
   };
 

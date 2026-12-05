@@ -1,6 +1,6 @@
 "use client";
 
-import { usePathname } from "next/navigation";
+import { usePathname, useSelectedLayoutSegment } from "next/navigation";
 import { Navbar } from "@/components/layout/Navbar";
 import { Footer } from "@/components/layout/Footer";
 import { KSRAssistantWidget } from "@/components/ui/KSRAssistantWidget";
@@ -9,7 +9,8 @@ import { BackToTopButton } from "@/components/ui/BackToTopButton";
 
 export function PublicLayoutWrapper({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
-  const isAdmin = pathname?.startsWith('/admin');
+  const segment = useSelectedLayoutSegment();
+  const isAdmin = segment === 'admin' || pathname?.startsWith('/admin');
 
   if (isAdmin) {
     return (

@@ -2,7 +2,7 @@
 
 import { useEffect, useRef } from "react";
 import Script from "next/script";
-import { usePathname } from "next/navigation";
+import { usePathname, useSelectedLayoutSegment } from "next/navigation";
 
 declare global {
   interface Window {
@@ -88,7 +88,8 @@ function classifyLinkEvent(rawHref: string): AnalyticsClickEventName | null {
 
 export function GoogleAnalytics() {
   const pathname = usePathname();
-  const isAdmin = pathname?.startsWith("/admin") ?? false;
+  const segment = useSelectedLayoutSegment();
+  const isAdmin = segment === "admin" || (pathname?.startsWith("/admin") ?? false);
   const isFirstLoadRef = useRef(true);
 
   useEffect(() => {
