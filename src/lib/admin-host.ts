@@ -18,6 +18,26 @@ export function isAdminBrowserHost(): boolean {
   return isAdminHostname(window.location.hostname);
 }
 
+export function getAdminOrigin(): string {
+  const configured = process.env.NEXT_PUBLIC_ADMIN_URL?.trim().replace(/\/$/, '');
+  if (configured) return configured;
+  return process.env.NODE_ENV === 'production'
+    ? 'https://admin.ksrshipping.com'
+    : 'http://admin.localhost:3000';
+}
+
+export function resolveAdminNotificationUrl(rawUrl?: string | null): string {
+  const origin = getAdminOrigin();
+  if (!rawUrl || rawUrl === '/admin' || rawUrl === '/admin/' || rawUrl === '/admin/dashboard') {
+    return `${origin}/`;
+  }
+  if (/^https?:\/\//i.test(rawUrl)) {
+    return rawUrl;
+  }
+  const normalizedPath = rawUrl.startsWith('/') ? rawUrl : `/${rawUrl}`;
+  return `${origin}${normalizedPath}`;
+}
+
 export function getAdminHomePath(): string {
   return isAdminBrowserHost() ? '/' : '/admin/dashboard';
 }

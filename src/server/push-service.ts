@@ -1,5 +1,6 @@
 import webpush from 'web-push';
 import { prisma } from '../lib/db';
+import { resolveAdminNotificationUrl } from '../lib/admin-host';
 
 const publicVapidKey = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY || 'BNAqPXzCPoBqtz9vsXbnZq5zdFcF_9ddDGmUx5KHQCzgO2ru0p2VMw7LgS3oS8UxHVEon0PJIvws1lYiWHNIrg4';
 const privateVapidKey = process.env.VAPID_PRIVATE_KEY || 'guvp9PwTa4M5TkwaAys7yZ0vhZGp9FLWecVXNxrOOI8';
@@ -38,7 +39,7 @@ export const pushService = {
       const pushPayload = JSON.stringify({
         title: payload.title,
         body: payload.message,
-        url: payload.url || '/admin/dashboard',
+        url: resolveAdminNotificationUrl(payload.url),
         icon: '/logo.png', // Assuming we have a logo
         badge: '/favicon.ico'
       });

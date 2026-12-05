@@ -18,9 +18,20 @@ self.addEventListener('push', function (event) {
 
 self.addEventListener('notificationclick', function (event) {
   event.notification.close();
-  if (event.notification.data && event.notification.data.url) {
-    event.waitUntil(
-      clients.openWindow(event.notification.data.url)
-    );
+  var rawUrl = event.notification.data && event.notification.data.url;
+  if (!rawUrl) return;
+
+  var targetUrl = rawUrl;
+  if (
+    (targetUrl === '/admin' || targetUrl.startsWith('/admin/')) &&
+    (self.location.hostname === 'www.ksrshipping.com' ||
+      self.location.hostname === 'ksrshipping.com')
+  ) {
+    targetUrl =
+      targetUrl === '/admin' || targetUrl === '/admin/' || targetUrl === '/admin/dashboard'
+        ? 'https://admin.ksrshipping.com/'
+        : 'https://admin.ksrshipping.com' + targetUrl;
   }
+
+  event.waitUntil(clients.openWindow(targetUrl));
 });
