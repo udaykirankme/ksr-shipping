@@ -15,6 +15,7 @@ import {
 import {
   normalizeTrackingMorePayload,
   NormalizedTrackingMorePayload,
+  stripGluedTrackingMoreFragments,
 } from '@/lib/courier/trackingmore-normalizer';
 
 export interface TrackingMoreSyncResult {
@@ -40,8 +41,12 @@ function isSameLocationAndNote(
   if (existingLoc !== incomingLoc) {
     return false;
   }
-  const existingNote = normalizeNoteForComparison(existing.note);
-  const incomingNote = normalizeNoteForComparison(incoming.note);
+  const existingNote = normalizeNoteForComparison(
+    stripGluedTrackingMoreFragments(existing.note || '')
+  );
+  const incomingNote = normalizeNoteForComparison(
+    stripGluedTrackingMoreFragments(incoming.note || '')
+  );
   return (!existingNote && !incomingNote) || existingNote === incomingNote;
 }
 
@@ -180,12 +185,16 @@ export async function applyTrackingMoreUpdate(
         );
         if (exactMatch) {
           matchedExistingIds.add(exactMatch.id);
-          if (!exactMatch.updated_by && exactMatch.status !== cp.status) {
+          if (!exactMatch.updated_by && (exactMatch.status !== cp.status || exactMatch.note !== cp.note)) {
             await tx.shipmentStatusHistory.update({
               where: { id: exactMatch.id },
-              data: { status: cp.status },
+              data: {
+                status: cp.status,
+                note: cp.note,
+              },
             });
             exactMatch.status = cp.status;
+            exactMatch.note = cp.note;
             repairedEvents++;
           }
           continue;

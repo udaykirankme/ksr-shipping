@@ -166,6 +166,50 @@ export function sanitizeTrackingMoreText(
   return result.replace(/\s{2,}/g, ' ').trim();
 }
 
+function hasExplicitDeliveryText(detailLower: string): boolean {
+  if (!detailLower) return false;
+  if (
+    detailLower.includes('out for delivery') ||
+    detailLower.includes('out_for_delivery') ||
+    /\bofd\b/i.test(detailLower) ||
+    detailLower.includes('undeliver') ||
+    detailLower.includes('not delivered') ||
+    detailLower.includes('attempt') ||
+    detailLower.includes('failed') ||
+    detailLower.includes('return') ||
+    /\brto\b/i.test(detailLower)
+  ) {
+    return false;
+  }
+  return (
+    detailLower.includes('delivered') ||
+    detailLower.includes('delivery done') ||
+    /\bpod\b/i.test(detailLower) ||
+    detailLower.includes('signed by') ||
+    detailLower.includes('handed over to consignee')
+  );
+}
+
+function classifyNonDeliveryDetail(detailLower: string): KSRTrackingStatus | string | null {
+  if (!detailLower) return null;
+  const textMatch = classifyRoutineCheckpointText(detailLower);
+  if (textMatch) {
+    return textMatch;
+  }
+  if (
+    detailLower.includes('transit') ||
+    detailLower.includes('on its way') ||
+    detailLower.includes('on the way') ||
+    detailLower.includes('dispatched') ||
+    detailLower.includes('departed') ||
+    detailLower.includes('arrived') ||
+    detailLower.includes('received')
+  ) {
+    return 'In Transit';
+  }
+  return null;
+}
+
 /**
  * Maps TrackingMore V5 status + sub_status + milestone + detail text into KSR shipment statuses.
  */
@@ -213,8 +257,16 @@ export function mapTrackingMoreStatus(
   }
 
   switch (ds) {
-    case 'delivered':
+    case 'delivered': {
+      // Guard against upstream TrackingMore V5 mis-tagging booking/pickup/transit scans as "delivered"
+      if (detail && !hasExplicitDeliveryText(detail)) {
+        const nonDeliveryStatus = classifyNonDeliveryDetail(detail);
+        if (nonDeliveryStatus) {
+          return nonDeliveryStatus;
+        }
+      }
       return 'Delivered';
+    }
 
     case 'out_for_delivery':
       return 'Out For Delivery';
@@ -260,13 +312,14 @@ export function mapTrackingMoreStatus(
       if (ms === 'out_for_delivery') {
         return 'Out For Delivery';
       }
-      if (
-        ms === 'delivered' ||
-        (combined.includes('delivered') &&
-          !combined.includes('undeliver') &&
-          !combined.includes('attempt') &&
-          !combined.includes('failed'))
-      ) {
+      if (hasExplicitDeliveryText(detail) || (ms === 'delivered' && !detail)) {
+        return 'Delivered';
+      }
+      if (ms === 'delivered' && detail) {
+        const nonDeliveryStatus = classifyNonDeliveryDetail(detail);
+        if (nonDeliveryStatus) {
+          return nonDeliveryStatus;
+        }
         return 'Delivered';
       }
       const textMatch = classifyRoutineCheckpointText(combined);
