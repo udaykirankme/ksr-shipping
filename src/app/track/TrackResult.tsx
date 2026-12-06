@@ -202,7 +202,7 @@ const getDynamicMessage = (
   }
 };
 
-const getTimezoneShortLabel = (d: Date = new Date()): string => {
+const getRawTimezoneShortLabel = (d: Date = new Date()): string => {
   try {
     const parts = new Intl.DateTimeFormat(undefined, {
       timeZoneName: "short",
@@ -213,9 +213,18 @@ const getTimezoneShortLabel = (d: Date = new Date()): string => {
   }
 };
 
+const getTimezoneShortLabel = (d: Date = new Date()): string => {
+  const raw = getRawTimezoneShortLabel(d);
+  if (!raw) return "";
+  if (/^(?:GMT|UTC)[+-]\d+(?::\d{2})?$/i.test(raw)) {
+    return "GMT";
+  }
+  return raw;
+};
+
 const getLocalTimezoneDisplay = (): string => {
   try {
-    const shortTz = getTimezoneShortLabel(new Date());
+    const shortTz = getRawTimezoneShortLabel(new Date());
     const ianaTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
     if (shortTz && ianaTz && shortTz !== ianaTz) {
       return `${shortTz}, ${ianaTz}`;

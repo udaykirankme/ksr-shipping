@@ -2,6 +2,85 @@ import { parseCalendarDate } from '@/lib/datetime';
 import { KSRTrackingStatus } from './types';
 import { TrackingMoreV5Event, TrackingMoreV5Package } from '@/server/services/trackingmore';
 
+const INDIAN_DOMESTIC_CARRIER_CODES = new Set([
+  'dtdc',
+  'dtdc-plus',
+  'bluedart',
+  'delhivery',
+  'xpressbees',
+  'ecom-express',
+  'shadowfax',
+  'ekart',
+  'gati',
+  'safexpress',
+  'professional-couriers',
+  'trackon',
+  'trackon-courier',
+  'shree-maruti',
+  'shree-maruti-courier',
+  'shree-tirupati',
+  'shree-tirupati-courier',
+  'anjani-courier',
+  'india-post',
+]);
+
+function isIndianDomesticCarrier(courierCode?: string | null): boolean {
+  if (!courierCode) return false;
+  return INDIAN_DOMESTIC_CARRIER_CODES.has(courierCode.trim().toLowerCase());
+}
+
+function classifyRoutineCheckpointText(combined: string): KSRTrackingStatus | string | null {
+  if (
+    combined.includes('not picked') ||
+    combined.includes('awaiting pickup') ||
+    combined.includes('ready for pickup') ||
+    combined.includes('pickup scheduled')
+  ) {
+    return 'Shipment Created';
+  }
+  if (
+    combined.includes('picked up') ||
+    combined.includes('pick up') ||
+    combined.includes('pickup') ||
+    combined.includes('collected')
+  ) {
+    return 'Picked Up';
+  }
+  if (
+    combined.includes('out_for_delivery') ||
+    combined.includes('out for delivery') ||
+    /\bofd\b/i.test(combined) ||
+    combined.includes('with delivery courier') ||
+    combined.includes('on vehicle for delivery')
+  ) {
+    return 'Out For Delivery';
+  }
+  if (
+    combined.includes('arrived at hub') ||
+    combined.includes('at hub') ||
+    combined.includes('arrived at destination') ||
+    combined.includes('reached destination')
+  ) {
+    return 'At Hub';
+  }
+  if (
+    (combined.includes('booked') ||
+      combined.includes('booking') ||
+      combined.includes('manifest') ||
+      combined.includes('label created') ||
+      combined.includes('order created') ||
+      combined.includes('softdata') ||
+      combined.includes('electronic info received') ||
+      combined.includes('info received')) &&
+    !combined.includes('transit') &&
+    !combined.includes('depart') &&
+    !combined.includes('delivered')
+  ) {
+    return 'Shipment Created';
+  }
+  return null;
+}
+
 export interface NormalizedTrackingMoreCheckpoint {
   status: KSRTrackingStatus | string;
   location: string;
@@ -113,36 +192,25 @@ export function mapTrackingMoreStatus(
       }
       return 'At Hub';
 
-    case 'in_transit':
-      if (
-        ms === 'picked_up' ||
-        sub === 'picked_up' ||
-        sub.includes('pickup') ||
-        combined.includes('picked up') ||
-        combined.includes('shipment picked up') ||
-        combined.includes('collected from')
-      ) {
-        return 'Picked Up';
-      }
-      if (
-        ms === 'out_for_delivery' ||
-        combined.includes('out_for_delivery') ||
-        combined.includes('out for delivery') ||
-        /\bofd\b/i.test(combined) ||
-        combined.includes('with delivery courier') ||
-        combined.includes('on vehicle for delivery')
-      ) {
+    case 'pickup':
+      return 'Picked Up';
+
+    case 'info_received':
+      return classifyRoutineCheckpointText(combined) || 'Shipment Created';
+
+    case 'in_transit': {
+      if (ms === 'out_for_delivery') {
         return 'Out For Delivery';
       }
-      if (
-        combined.includes('arrived at hub') ||
-        combined.includes('at hub') ||
-        combined.includes('arrived at destination') ||
-        combined.includes('reached destination')
-      ) {
-        return 'At Hub';
+      const textMatch = classifyRoutineCheckpointText(combined);
+      if (textMatch) {
+        return textMatch;
+      }
+      if (ms === 'picked_up' || sub === 'picked_up') {
+        return 'Picked Up';
       }
       return 'In Transit';
+    }
 
     case 'delivery_attempted':
     case 'exception':
@@ -153,10 +221,10 @@ export function mapTrackingMoreStatus(
     case 'processing':
     case 'pending':
     case 'querying':
-      return 'Shipment Created';
+      return classifyRoutineCheckpointText(combined) || 'Shipment Created';
 
-    default:
-      if (ms === 'out_for_delivery' || combined.includes('out_for_delivery') || combined.includes('out for delivery') || /\bofd\b/i.test(combined)) {
+    default: {
+      if (ms === 'out_for_delivery') {
         return 'Out For Delivery';
       }
       if (
@@ -168,13 +236,25 @@ export function mapTrackingMoreStatus(
       ) {
         return 'Delivered';
       }
-      if (ms === 'picked_up' || combined.includes('picked up') || combined.includes('collected')) {
+      const textMatch = classifyRoutineCheckpointText(combined);
+      if (textMatch) {
+        return textMatch;
+      }
+      if (ms === 'picked_up') {
         return 'Picked Up';
       }
-      if (ms === 'in_transit' || combined.includes('transit') || combined.includes('departed') || combined.includes('arrived')) {
+      if (
+        ms === 'in_transit' ||
+        combined.includes('transit') ||
+        combined.includes('departed') ||
+        combined.includes('arrived') ||
+        combined.includes('dispatched') ||
+        combined.includes('received')
+      ) {
         return 'In Transit';
       }
       return 'Shipment Created';
+    }
   }
 }
 
@@ -206,14 +286,23 @@ export function extractTrackingMoreEdd(item: TrackingMoreV5Package | Record<stri
   return null;
 }
 
-function parseEventTimestamp(rawDate: string | null | undefined): Date | null {
+function parseEventTimestamp(
+  rawDate: string | null | undefined,
+  courierCode?: string | null
+): Date | null {
   if (!rawDate) return null;
   let ts = String(rawDate).trim();
   if (!ts) return null;
 
-  // Normalize "YYYY-MM-DD HH:mm:ss" without explicit timezone offset to IST (+05:30)
-  if (!/[zZ]|[+-]\d{2}(?::?\d{2})?$/.test(ts)) {
-    ts = ts.includes(' ') ? `${ts.replace(' ', 'T')}+05:30` : `${ts}T00:00:00+05:30`;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(ts)) {
+    ts = `${ts}T00:00:00+05:30`;
+  } else if (!/(?:[zZ]|[+-]\d{2}(?::?\d{2})?)$/.test(ts)) {
+    const normalizedSep = ts.includes(' ') && !ts.includes('T') ? ts.replace(' ', 'T') : ts;
+    ts = `${normalizedSep}+05:30`;
+  } else if (/(?:[zZ]|[+-]00(?::?00)?)$/.test(ts) && isIndianDomesticCarrier(courierCode)) {
+    // TrackingMore V5 attaches Z / +00:00 onto offset-less IST scans from Indian domestic couriers
+    const normalizedSep = ts.includes(' ') && !ts.includes('T') ? ts.replace(' ', 'T') : ts;
+    ts = normalizedSep.replace(/(?:[zZ]|[+-]00(?::?00)?)$/, '+05:30');
   }
 
   const parsed = new Date(ts);
@@ -241,9 +330,11 @@ function buildV5EventLocation(cp: TrackingMoreV5Event, trackingNumber: string): 
  */
 export function normalizeTrackingMorePayload(
   item: TrackingMoreV5Package,
-  officialTrackingId?: string | null
+  officialTrackingId?: string | null,
+  courierCode?: string | null
 ): NormalizedTrackingMorePayload {
   const trackingNumber = officialTrackingId || item.tracking_number;
+  const effectiveCourierCode = (courierCode || item.courier_code || '').trim().toLowerCase();
   const mainStatus = (item.status || '').trim().toLowerCase();
   const mainSubStatus = (item.sub_status || '').trim();
   const latestMilestone = (item.latest_milestone || '').trim();
@@ -255,14 +346,26 @@ export function normalizeTrackingMorePayload(
   for (const cp of rawEvents) {
     if (!cp || typeof cp !== 'object') continue;
 
-    const occurredAt = parseEventTimestamp(cp.event_date);
+    const occurredAt = parseEventTimestamp(cp.event_date, effectiveCourierCode);
     if (!occurredAt) continue;
 
-    const cleanDetail = sanitizeTrackingMoreText(cp.detail || '', trackingNumber);
+    const rawDetail =
+      cp.detail ||
+      (cp as any).event_description ||
+      (cp as any).details ||
+      '';
+    const cleanDetail = sanitizeTrackingMoreText(rawDetail, trackingNumber);
     const cleanLocation = buildV5EventLocation(cp, trackingNumber);
-    const cpStatus = cp.event_status || mainStatus;
-    const cpSubstatus = cp.event_substatus || mainSubStatus;
-    const cpMilestone = cp.milestone || latestMilestone;
+
+    const hasOwnSignal = Boolean(
+      (cp.event_status || '').trim() ||
+      (cp.event_substatus || '').trim() ||
+      (cp.milestone || '').trim() ||
+      cleanDetail
+    );
+    const cpStatus = cp.event_status || (hasOwnSignal ? '' : mainStatus);
+    const cpSubstatus = cp.event_substatus || (hasOwnSignal ? '' : mainSubStatus);
+    const cpMilestone = cp.milestone || (hasOwnSignal ? '' : latestMilestone);
 
     const mappedStatus = mapTrackingMoreStatus(cpStatus, cpSubstatus, cleanDetail, cpMilestone);
     const finalNote = cleanDetail || mappedStatus;
@@ -278,7 +381,7 @@ export function normalizeTrackingMorePayload(
       location: cleanLocation,
       note: finalNote,
       occurred_at: occurredAt,
-      raw_status: cpStatus || mainStatus || 'unknown',
+      raw_status: cpStatus || 'unknown',
     });
   }
 
@@ -292,7 +395,7 @@ export function normalizeTrackingMorePayload(
     ? mapTrackingMoreStatus(mainStatus, mainSubStatus, latestCheckpoint?.note, latestMilestone)
     : latestCheckpoint?.status || 'Shipment Created';
 
-  const deliveryDate = parseEventTimestamp(item.delivery_date);
+  const deliveryDate = parseEventTimestamp(item.delivery_date, effectiveCourierCode);
   const currentLocation = latestCheckpoint?.location || '';
   const estimatedDelivery = extractTrackingMoreEdd(item);
 

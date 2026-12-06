@@ -29,13 +29,12 @@ export interface TrackingMoreSyncResult {
   last_scan_at: Date | null;
 }
 
-function isSameTrackingMoreCheckpoint(
-  existing: { location: string | null; occurred_at: Date; note: string | null },
-  incoming: { location: string; occurred_at: Date; note: string }
+const IST_DOUBLE_OFFSET_MS = 330 * 60 * 1000; // +05:30 shift previously applied onto UTC-tagged IST scans
+
+function isSameLocationAndNote(
+  existing: { location: string | null; note: string | null },
+  incoming: { location: string; note: string }
 ): boolean {
-  if (existing.occurred_at.getTime() !== incoming.occurred_at.getTime()) {
-    return false;
-  }
   const existingLoc = (existing.location || '').trim().toLowerCase();
   const incomingLoc = (incoming.location || '').trim().toLowerCase();
   if (existingLoc !== incomingLoc) {
@@ -44,6 +43,16 @@ function isSameTrackingMoreCheckpoint(
   const existingNote = normalizeNoteForComparison(existing.note);
   const incomingNote = normalizeNoteForComparison(incoming.note);
   return (!existingNote && !incomingNote) || existingNote === incomingNote;
+}
+
+function isSameTrackingMoreCheckpoint(
+  existing: { location: string | null; occurred_at: Date; note: string | null },
+  incoming: { location: string; occurred_at: Date; note: string }
+): boolean {
+  if (existing.occurred_at.getTime() !== incoming.occurred_at.getTime()) {
+    return false;
+  }
+  return isSameLocationAndNote(existing, incoming);
 }
 
 function buildCreateOptions(courierCode: string, receiverPincode?: string | null) {
@@ -161,11 +170,50 @@ export async function applyTrackingMoreUpdate(
       }
 
       const currentHistory = [...freshShipment.history];
+      const matchedExistingIds = new Set<string>();
       let newEventsInserted = 0;
+      let repairedEvents = 0;
 
       for (const cp of normalized.checkpoints) {
-        const duplicate = currentHistory.some((existing) => isSameTrackingMoreCheckpoint(existing, cp));
-        if (duplicate) continue;
+        const exactMatch = currentHistory.find(
+          (existing) => !matchedExistingIds.has(existing.id) && isSameTrackingMoreCheckpoint(existing, cp)
+        );
+        if (exactMatch) {
+          matchedExistingIds.add(exactMatch.id);
+          if (!exactMatch.updated_by && exactMatch.status !== cp.status) {
+            await tx.shipmentStatusHistory.update({
+              where: { id: exactMatch.id },
+              data: { status: cp.status },
+            });
+            exactMatch.status = cp.status;
+            repairedEvents++;
+          }
+          continue;
+        }
+
+        const shiftedMatch = currentHistory.find(
+          (existing) =>
+            !matchedExistingIds.has(existing.id) &&
+            !existing.updated_by &&
+            existing.occurred_at.getTime() - cp.occurred_at.getTime() === IST_DOUBLE_OFFSET_MS &&
+            isSameLocationAndNote(existing, cp)
+        );
+        if (shiftedMatch) {
+          matchedExistingIds.add(shiftedMatch.id);
+          await tx.shipmentStatusHistory.update({
+            where: { id: shiftedMatch.id },
+            data: {
+              occurred_at: cp.occurred_at,
+              status: cp.status,
+              note: cp.note,
+            },
+          });
+          shiftedMatch.occurred_at = cp.occurred_at;
+          shiftedMatch.status = cp.status;
+          shiftedMatch.note = cp.note;
+          repairedEvents++;
+          continue;
+        }
 
         const created = await tx.shipmentStatusHistory.create({
           data: {
@@ -176,6 +224,7 @@ export async function applyTrackingMoreUpdate(
             occurred_at: cp.occurred_at,
           },
         });
+        matchedExistingIds.add(created.id);
         currentHistory.push(created);
         newEventsInserted++;
       }
@@ -212,7 +261,7 @@ export async function applyTrackingMoreUpdate(
       const updateData: Record<string, unknown> = {
         updated_at: now,
       };
-      let hasMeaningfulChange = newEventsInserted > 0;
+      let hasMeaningfulChange = newEventsInserted > 0 || repairedEvents > 0;
 
       const existingRank = getStatusRank(freshShipment.current_status, freshShipment.customer_update);
       const historyRank = highestAchievedEvent
@@ -259,6 +308,16 @@ export async function applyTrackingMoreUpdate(
           const misc = Number((freshShipment as any).miscellaneous_charges) || 0;
           updateData.profit = Math.round((received - paid - misc) * 100) / 100;
         }
+      }
+
+      if (
+        freshShipment.delivered_at &&
+        repairedEvents > 0 &&
+        normalized.delivery_date &&
+        freshShipment.delivered_at.getTime() - normalized.delivery_date.getTime() === IST_DOUBLE_OFFSET_MS
+      ) {
+        updateData.delivered_at = normalized.delivery_date;
+        hasMeaningfulChange = true;
       }
 
       const nextLocation = chronologicallyLatest?.location || normalized.current_location;
@@ -421,7 +480,7 @@ export async function syncShipmentWithTrackingMore(
     await retrackPackages([trackingItem.id]);
   }
 
-  const normalized = normalizeTrackingMorePayload(trackingItem, officialTrackingId);
+  const normalized = normalizeTrackingMorePayload(trackingItem, officialTrackingId, courierCode);
   return applyTrackingMoreUpdate(shipment.id, normalized);
 }
 
@@ -490,7 +549,7 @@ export async function registerAndSyncTrackingMore(shipmentId: string): Promise<T
       };
     }
 
-    const normalized = normalizeTrackingMorePayload(trackingItem, officialTrackingId);
+    const normalized = normalizeTrackingMorePayload(trackingItem, officialTrackingId, courierCode);
     return await applyTrackingMoreUpdate(shipment.id, normalized);
   } catch (err: any) {
     console.warn(`[TrackingMore V5] registerAndSyncTrackingMore failed for ${shipmentId}: ${err?.message || 'Unknown error'}`);
