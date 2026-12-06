@@ -1,9 +1,21 @@
 "use client";
 
 import { isCancelledOrReturnedStatus } from '@/lib/courier/normalization';
+import { getTrackingMode, getTrackingMoreCode, normalizeServiceSlug } from '@/lib/courier/registry';
+import {
+  DEFAULT_TRACKING_ALERT_THRESHOLDS,
+  TrackingAlertThresholds,
+  clearSnoozedTrackingAlerts,
+  evaluateTrackingAlert,
+  getSnoozedAlertKeys,
+  parseTrackingAlertThresholds,
+  snoozeTrackingAlertKey,
+} from '@/lib/courier/tracking-alerts';
+import { TrackingAlertModal } from '@/components/admin/TrackingAlertModal';
+import { SettingsService } from '@/lib/settings-service';
 
-import { useState, useEffect, useRef } from 'react';
-import { useRouter } from 'next/navigation';
+import { useState, useEffect, useRef, useMemo } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import { shipmentService } from '@/lib/shipment-service';
 import { formatDateTime, formatCurrency, formatDateToYYYYMMDD, formatIndianNumberString } from '@/lib/format';
@@ -13,7 +25,7 @@ import {
   toBusinessTimeInput,
   toBusinessDateInput,
 } from '@/lib/datetime';
-import { ArrowLeft, Save, MapPin, Clock, Copy, ArchiveRestore, Trash2, Truck, Plane, CheckCircle2, RefreshCw, Share2, Edit3, RotateCcw, X, Check } from "lucide-react";
+import { ArrowLeft, Save, MapPin, Clock, Copy, ArchiveRestore, Trash2, Truck, Plane, CheckCircle2, RefreshCw, Share2, Edit3, RotateCcw, X, Check, Sparkles, AlertTriangle } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { PremiumSelect } from "@/components/ui/PremiumSelect";
 import { PremiumDatePicker } from "@/components/ui/PremiumDatePicker";
@@ -131,6 +143,7 @@ function getShareableStatus(shipment: {
 
 export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: string, initialData: any }) {
   const router = useRouter();
+  const searchParams = useSearchParams();
   const confirm = useConfirm();
   const [shipment, setShipment] = useState(initialData);
   const [formData, setFormData] = useState<any>({ 
@@ -157,6 +170,30 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
   }));
   const [dbServices, setDbServices] = useState<ServiceItem[]>([]);
   const [dbServiceThrough, setDbServiceThrough] = useState<ServiceItem[]>([]);
+
+  // Live carrier auto-detect state (Edit mode only)
+  const [detectingCarrier, setDetectingCarrier] = useState(false);
+  const [detectedMatches, setDetectedMatches] = useState<
+    Array<{
+      courier_code: string;
+      courier_name: string;
+      service_slug: string;
+      service_name: string;
+    }>
+  >([]);
+  const [autoDetectedForTracking, setAutoDetectedForTracking] = useState<string | null>(null);
+  const hasEditedTrackingIdRef = useRef(false);
+  const manualOverrideTrackingRef = useRef<string | null>(null);
+  const detectSeqRef = useRef(0);
+  const officialTrackingInputRef = useRef<HTMLInputElement>(null);
+
+  // Tracking warning alert state
+  const [alertThresholds, setAlertThresholds] = useState<TrackingAlertThresholds>(
+    DEFAULT_TRACKING_ALERT_THRESHOLDS
+  );
+  const [snoozedKeys, setSnoozedKeys] = useState<Set<string>>(() => new Set());
+  const [alertModalOpen, setAlertModalOpen] = useState(false);
+  const hasAutoOpenedAlertRef = useRef(false);
 
   // Edit Status modal state
   const [editingHistoryItem, setEditingHistoryItem] = useState<any | null>(null);
@@ -195,6 +232,127 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
   const updateStatusRef = useRef<HTMLDivElement>(null);
   const timelineCardRef = useRef<HTMLDivElement>(null);
   const [timelineHeight, setTimelineHeight] = useState<number | null>(null);
+
+  useEffect(() => {
+    setSnoozedKeys(getSnoozedAlertKeys());
+    Promise.all([
+      ServicesApi.getServices().catch(() => []),
+      ServiceThroughApi.getItems().catch(() => []),
+      SettingsService.getSettings().catch(() => ({})),
+    ]).then(([s, st, settings]) => {
+      if (Array.isArray(s)) setDbServices(s.filter(i => i.is_enabled));
+      if (Array.isArray(st)) setDbServiceThrough(st.filter(i => i.is_enabled));
+      if (settings && typeof settings === 'object') {
+        setAlertThresholds(parseTrackingAlertThresholds(settings as Record<string, string>));
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    const action = searchParams.get('action');
+    if (!action || isDelivered) return;
+
+    if (action === 'edit-carrier') {
+      hasAutoOpenedAlertRef.current = true;
+      setIsEditing(true);
+      setTimeout(() => {
+        officialTrackingInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        officialTrackingInputRef.current?.focus();
+      }, 120);
+    } else if (action === 'manual-update') {
+      hasAutoOpenedAlertRef.current = true;
+      setTimeout(() => {
+        updateStatusRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 120);
+    }
+  }, [searchParams, isDelivered]);
+
+  const shipmentAlert = useMemo(
+    () => evaluateTrackingAlert(shipment, alertThresholds),
+    [shipment, alertThresholds]
+  );
+
+  useEffect(() => {
+    if (hasAutoOpenedAlertRef.current) return;
+    if (shipmentAlert && !snoozedKeys.has(shipmentAlert.snoozeKey)) {
+      hasAutoOpenedAlertRef.current = true;
+      setAlertModalOpen(true);
+    }
+  }, [shipmentAlert, snoozedKeys]);
+
+  useEffect(() => {
+    if (!isEditing || isDelivered || !hasEditedTrackingIdRef.current) return;
+
+    const trimmed = String(formData.official_tracking_id || '').trim();
+    if (!trimmed) {
+      manualOverrideTrackingRef.current = null;
+      setDetectedMatches([]);
+      setAutoDetectedForTracking(null);
+      setDetectingCarrier(false);
+      return;
+    }
+
+    if (manualOverrideTrackingRef.current && manualOverrideTrackingRef.current !== trimmed) {
+      manualOverrideTrackingRef.current = null;
+    }
+
+    if (trimmed.length < 6) {
+      setDetectedMatches([]);
+      setAutoDetectedForTracking(null);
+      setDetectingCarrier(false);
+      return;
+    }
+
+    const seq = ++detectSeqRef.current;
+    const timer = setTimeout(async () => {
+      setDetectingCarrier(true);
+      try {
+        const res = await shipmentService.detectCarrier(trimmed);
+        if (seq !== detectSeqRef.current) return;
+
+        const resolved = (res?.matches || [])
+          .map((match) => {
+            const normTarget = normalizeServiceSlug(match.service_slug);
+            const dbMatch = dbServices.find(
+              (s) =>
+                s.slug === match.service_slug ||
+                normalizeServiceSlug(s.slug) === normTarget ||
+                normalizeServiceSlug(s.name) === normTarget
+            );
+            if (!dbMatch) return null;
+            return {
+              ...match,
+              service_slug: dbMatch.slug,
+              service_name: dbMatch.name,
+            };
+          })
+          .filter((item): item is NonNullable<typeof item> => item !== null);
+
+        setDetectedMatches(resolved);
+
+        if (resolved.length > 0 && manualOverrideTrackingRef.current !== trimmed) {
+          setFormData((prev: any) => ({
+            ...prev,
+            service: resolved[0].service_slug,
+          }));
+          setAutoDetectedForTracking(trimmed);
+        } else if (resolved.length === 0) {
+          setAutoDetectedForTracking(null);
+        }
+      } catch {
+        if (seq === detectSeqRef.current) {
+          setDetectedMatches([]);
+          setAutoDetectedForTracking(null);
+        }
+      } finally {
+        if (seq === detectSeqRef.current) {
+          setDetectingCarrier(false);
+        }
+      }
+    }, 450);
+
+    return () => clearTimeout(timer);
+  }, [formData.official_tracking_id, isEditing, isDelivered, dbServices]);
 
   useEffect(() => {
     const calculateTimelineHeight = () => {
@@ -270,6 +428,9 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => {
     const { name } = e.target;
     let value = e.target.value;
+    if (name === 'official_tracking_id') {
+      hasEditedTrackingIdRef.current = true;
+    }
     if (e.target.type === 'number') {
       if (value.length > 1 && value.startsWith('0') && !value.startsWith('0.')) {
         value = value.replace(/^0+/, '');
@@ -319,8 +480,8 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
 
   const canSubmitStatusUpdate = isStatusFormComplete(statusUpdate);
   const canShareStatusUpdate = shareableStatus !== null;
-  const normalizedCourierService = (shipment.service || '').toLowerCase().replace(/[\s\-_]+/g, '');
-  const canSyncCourierTracking = normalizedCourierService === 'delhiveryb2b' || normalizedCourierService === 'delhiveryb2c' || normalizedCourierService === 'delhivery';
+  const trackingMode = getTrackingMode(shipment.service);
+  const canSyncCourierTracking = trackingMode === 'delhivery_direct' || trackingMode === 'trackingmore';
 
   const notifyShipmentsChanged = () => {
     try {
@@ -433,6 +594,10 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
         booked_time: updated.booked_date ? toBusinessTimeInput(updated.booked_date) : prev.booked_time
       }));
       setIsEditing(false);
+      hasEditedTrackingIdRef.current = false;
+      manualOverrideTrackingRef.current = null;
+      setDetectedMatches([]);
+      setAutoDetectedForTracking(null);
       setSuccess('Shipment details updated successfully');
       notifyShipmentsChanged();
     } catch (err: unknown) {
@@ -743,7 +908,7 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
   const handleSyncTracking = async () => {
     if (syncing) return;
     if (!canSyncCourierTracking) {
-      setError('Sync tracking is only supported for Delhivery B2B and Delhivery B2C shipments.');
+      setError('Sync tracking is only supported for Delhivery and TrackingMore-enabled shipments.');
       return;
     }
     if (!shipment.official_tracking_id) {
@@ -768,7 +933,9 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
 
     const statusText = syncResult?.current_status || 'Updated';
     const eventCount = syncResult?.new_events ?? 0;
-    const successMsg = `Tracking synced successfully: ${statusText} (${eventCount} update${eventCount === 1 ? '' : 's'} recorded)`;
+    const successMsg = syncResult?.skipped && syncResult?.reason
+      ? `Tracking sync skipped: ${syncResult.reason}`
+      : `Tracking synced successfully: ${statusText} (${eventCount} update${eventCount === 1 ? '' : 's'} recorded)`;
     setSuccess(successMsg);
 
     try {
@@ -889,6 +1056,17 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2 sm:gap-3 w-full sm:w-auto mt-2 sm:mt-0">
+          {shipmentAlert && (
+            <button
+              type="button"
+              onClick={() => setAlertModalOpen(true)}
+              className="flex items-center gap-1.5 rounded-xl bg-amber-50 px-3.5 py-2 text-sm font-semibold text-amber-800 border border-amber-200 hover:bg-amber-100 transition-colors cursor-pointer"
+              title="View tracking attention warning"
+            >
+              <AlertTriangle className="w-4 h-4 text-amber-600" />
+              <span>{shipmentAlert.badgeLabel}</span>
+            </button>
+          )}
           {canSyncCourierTracking && (
             <button 
               type="button"
@@ -898,7 +1076,7 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
               title={shipment.official_tracking_id ? "Sync tracking events from courier partner" : "No official tracking ID assigned to sync"}
             >
               <RefreshCw className={`w-4 h-4 text-orange-500 ${syncing ? 'animate-spin' : ''}`} />
-              <span>{syncing ? 'Syncing...' : 'Sync Tracking'}</span>
+              <span>{syncing ? 'Syncing...' : 'Sync Now'}</span>
             </button>
           )}
           <button onClick={refreshData} className="p-2 hover:bg-gray-100 rounded-xl transition-colors border border-gray-200" title="Refresh">
@@ -964,6 +1142,10 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
                      type="button"
                       onClick={() => {
                         if (isEditing) {
+                          hasEditedTrackingIdRef.current = false;
+                          manualOverrideTrackingRef.current = null;
+                          setDetectedMatches([]);
+                          setAutoDetectedForTracking(null);
                           setFormData((prev: any) => ({
                             ...prev,
                             ...shipment,
@@ -1031,7 +1213,11 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
                   <label className="block text-sm font-medium text-gray-700 mb-2">Service <span className="text-red-500">*</span></label>
                   <PremiumSelect
                     value={formData.service || ''}
-                    onChange={(value) => handleChange({ target: { name: 'service', value } } as any)}
+                    onChange={(value) => {
+                      manualOverrideTrackingRef.current = String(formData.official_tracking_id || '').trim() || '__manual__';
+                      setAutoDetectedForTracking(null);
+                      handleChange({ target: { name: 'service', value } } as any);
+                    }}
                     options={[
                       ...dbServices.map(s => ({ label: s.name, value: s.slug })),
                       ...(formData.service && !dbServices.find(s => s.slug === formData.service) ? [{ label: formData.service, value: formData.service }] : [])
@@ -1040,6 +1226,38 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
                     disabled={isDelivered || !isEditing}
                     required
                   />
+                  {isEditing && detectingCarrier && (
+                    <p className="mt-1.5 text-xs text-gray-500 flex items-center gap-1.5">
+                      <RefreshCw className="w-3 h-3 animate-spin text-orange-500" />
+                      <span>Detecting carrier...</span>
+                    </p>
+                  )}
+                  {isEditing && !detectingCarrier && autoDetectedForTracking === String(formData.official_tracking_id || '').trim() && detectedMatches.length > 0 && (
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                        <Sparkles className="w-3 h-3" />
+                        Auto-detected: {detectedMatches.find(m => m.service_slug === formData.service)?.service_name || detectedMatches[0].service_name}
+                      </span>
+                      {detectedMatches.length > 1 && detectedMatches.map((match) => (
+                        <button
+                          key={match.courier_code}
+                          type="button"
+                          onClick={() => {
+                            manualOverrideTrackingRef.current = null;
+                            setAutoDetectedForTracking(String(formData.official_tracking_id || '').trim());
+                            handleChange({ target: { name: 'service', value: match.service_slug } } as any);
+                          }}
+                          className={`px-2 py-0.5 rounded-full text-[11px] font-medium border transition-colors cursor-pointer ${
+                            formData.service === match.service_slug
+                              ? 'bg-orange-500 text-white border-orange-500'
+                              : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-orange-50 hover:border-orange-200'
+                          }`}
+                        >
+                          {match.service_name}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
                 <div>
                   <label className="block text-sm font-medium text-gray-700 mb-2">Service Through <span className="text-red-500">*</span></label>
@@ -1060,6 +1278,7 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
                     Official Tracking Number <span className="text-red-500">*</span>
                   </label>
                   <input
+                    ref={officialTrackingInputRef}
                     required
                     name="official_tracking_id"
                     value={formData.official_tracking_id || ''}
@@ -1235,6 +1454,24 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
                     <label className="block text-sm font-medium text-gray-700 mb-2">City <span className="text-red-500">*</span></label>
                     <input required name="receiver_city" value={formData.receiver_city || ''} onChange={handleChange} disabled={isDelivered || !isEditing} className="w-full rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all disabled:bg-gray-50 disabled:text-gray-500" />
                   </div>
+                  {(getTrackingMoreCode(formData.service) === 'dpd' || Boolean(formData.receiver_pincode)) && (
+                    <div>
+                      <label className="block text-sm font-medium text-gray-700 mb-2">
+                        Pincode
+                        {getTrackingMoreCode(formData.service) === 'dpd' && (
+                          <span className="ml-1.5 text-[11px] font-semibold text-orange-600">(Recommended for DPD)</span>
+                        )}
+                      </label>
+                      <input
+                        name="receiver_pincode"
+                        value={formData.receiver_pincode || ''}
+                        onChange={handleChange}
+                        disabled={isDelivered || !isEditing}
+                        placeholder="Enter destination pincode"
+                        className="w-full rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all disabled:bg-gray-50 disabled:text-gray-500"
+                      />
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -1749,6 +1986,41 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
           </div>
         </div>
       )}
+      {/* Tracking Attention Warning Modal */}
+      <TrackingAlertModal
+        open={alertModalOpen}
+        alerts={shipmentAlert && !snoozedKeys.has(shipmentAlert.snoozeKey) ? [shipmentAlert] : shipmentAlert ? [shipmentAlert] : []}
+        hasSnoozedAlerts={Boolean(shipmentAlert && snoozedKeys.has(shipmentAlert.snoozeKey))}
+        onClose={() => setAlertModalOpen(false)}
+        onRetrySync={async () => {
+          await handleSyncTracking();
+        }}
+        onChangeCarrier={() => {
+          setAlertModalOpen(false);
+          if (!isDelivered) {
+            setIsEditing(true);
+            setTimeout(() => {
+              officialTrackingInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              officialTrackingInputRef.current?.focus();
+            }, 120);
+          }
+        }}
+        onUpdateManually={() => {
+          setAlertModalOpen(false);
+          setTimeout(() => {
+            updateStatusRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }, 120);
+        }}
+        onSnooze={(snoozeKey) => {
+          snoozeTrackingAlertKey(snoozeKey);
+          setSnoozedKeys(getSnoozedAlertKeys());
+          setAlertModalOpen(false);
+        }}
+        onResetSnoozed={() => {
+          clearSnoozedTrackingAlerts();
+          setSnoozedKeys(new Set());
+        }}
+      />
     </div>
   );
 }

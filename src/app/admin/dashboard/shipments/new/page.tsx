@@ -1,12 +1,13 @@
 "use client";
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { shipmentService } from '@/lib/shipment-service';
 import { getQuote } from '@/lib/quote-service';
-import { ArrowLeft, Save, RefreshCw, Share2, Plane, Truck, Check, Copy } from 'lucide-react';
+import { ArrowLeft, Save, RefreshCw, Share2, Plane, Truck, Check, Copy, Sparkles } from 'lucide-react';
 import Link from 'next/link';
 import { ServicesApi, ServiceThroughApi, ServiceItem } from '@/lib/services-api';
+import { normalizeServiceSlug, getTrackingMoreCode } from '@/lib/courier/registry';
 import { PremiumSelect } from "@/components/ui/PremiumSelect";
 import { PremiumDatePicker } from "@/components/ui/PremiumDatePicker";
 import { PremiumTimePicker } from "@/components/ui/PremiumTimePicker";
@@ -40,6 +41,19 @@ export default function NewShipmentPage() {
 
   const [dbServices, setDbServices] = useState<ServiceItem[]>([]);
   const [dbServiceThrough, setDbServiceThrough] = useState<ServiceItem[]>([]);
+
+  const [detectingCarrier, setDetectingCarrier] = useState(false);
+  const [detectedMatches, setDetectedMatches] = useState<
+    Array<{
+      courier_code: string;
+      courier_name: string;
+      service_slug: string;
+      service_name: string;
+    }>
+  >([]);
+  const [autoDetectedForTracking, setAutoDetectedForTracking] = useState<string | null>(null);
+  const manualOverrideTrackingRef = useRef<string | null>(null);
+  const detectSeqRef = useRef(0);
 
   const [formData, setFormData] = useState(() => ({
     official_tracking_id: '',
@@ -117,6 +131,80 @@ export default function NewShipmentPage() {
         });
     }
   }, [quoteId]);
+
+  useEffect(() => {
+    if (entryType !== 'shipment') return;
+
+    const trimmed = formData.official_tracking_id.trim();
+    if (!trimmed) {
+      manualOverrideTrackingRef.current = null;
+      setDetectedMatches([]);
+      setAutoDetectedForTracking(null);
+      setDetectingCarrier(false);
+      return;
+    }
+
+    if (manualOverrideTrackingRef.current && manualOverrideTrackingRef.current !== trimmed) {
+      manualOverrideTrackingRef.current = null;
+    }
+
+    if (trimmed.length < 6) {
+      setDetectedMatches([]);
+      setAutoDetectedForTracking(null);
+      setDetectingCarrier(false);
+      return;
+    }
+
+    const seq = ++detectSeqRef.current;
+    const timer = setTimeout(async () => {
+      setDetectingCarrier(true);
+      try {
+        const res = await shipmentService.detectCarrier(trimmed);
+        if (seq !== detectSeqRef.current) return;
+
+        const resolved = (res?.matches || [])
+          .map((match) => {
+            const normTarget = normalizeServiceSlug(match.service_slug);
+            const dbMatch = dbServices.find(
+              (s) =>
+                s.slug === match.service_slug ||
+                normalizeServiceSlug(s.slug) === normTarget ||
+                normalizeServiceSlug(s.name) === normTarget
+            );
+            if (!dbMatch) return null;
+            return {
+              ...match,
+              service_slug: dbMatch.slug,
+              service_name: dbMatch.name,
+            };
+          })
+          .filter((item): item is NonNullable<typeof item> => item !== null);
+
+        setDetectedMatches(resolved);
+
+        if (resolved.length > 0 && manualOverrideTrackingRef.current !== trimmed) {
+          setFormData((prev) => ({
+            ...prev,
+            service: resolved[0].service_slug,
+          }));
+          setAutoDetectedForTracking(trimmed);
+        } else if (resolved.length === 0) {
+          setAutoDetectedForTracking(null);
+        }
+      } catch {
+        if (seq === detectSeqRef.current) {
+          setDetectedMatches([]);
+          setAutoDetectedForTracking(null);
+        }
+      } finally {
+        if (seq === detectSeqRef.current) {
+          setDetectingCarrier(false);
+        }
+      }
+    }, 450);
+
+    return () => clearTimeout(timer);
+  }, [formData.official_tracking_id, entryType, dbServices]);
 
   const handleSameAsSenderChange = (checked: boolean) => {
     setSameAsSender(checked);
@@ -300,7 +388,10 @@ export default function NewShipmentPage() {
             <button 
               onClick={() => {
                 setCreatedId(null);
-                                setSameAsSender(false);
+                setSameAsSender(false);
+                manualOverrideTrackingRef.current = null;
+                setDetectedMatches([]);
+                setAutoDetectedForTracking(null);
                 setFormData((prev) => ({
                   ...prev,
                   official_tracking_id: '',
@@ -599,11 +690,47 @@ export default function NewShipmentPage() {
                   <label className="block text-sm font-medium text-gray-700 mb-2">Service <span className="text-red-500">*</span></label>
                   <PremiumSelect
                     value={formData.service}
-                    onChange={(value) => handleChange({ target: { name: 'service', value } } as any)}
+                    onChange={(value) => {
+                      manualOverrideTrackingRef.current = formData.official_tracking_id.trim() || '__manual__';
+                      setAutoDetectedForTracking(null);
+                      handleChange({ target: { name: 'service', value } } as any);
+                    }}
                     options={dbServices.map(s => ({ label: s.name, value: s.slug }))}
                     placeholder="Select Service..."
                     required
                   />
+                  {detectingCarrier && (
+                    <p className="mt-1.5 text-xs text-gray-500 flex items-center gap-1.5">
+                      <RefreshCw className="w-3 h-3 animate-spin text-orange-500" />
+                      <span>Detecting carrier...</span>
+                    </p>
+                  )}
+                  {!detectingCarrier && autoDetectedForTracking === formData.official_tracking_id.trim() && detectedMatches.length > 0 && (
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                        <Sparkles className="w-3 h-3" />
+                        Auto-detected: {detectedMatches.find(m => m.service_slug === formData.service)?.service_name || detectedMatches[0].service_name}
+                      </span>
+                      {detectedMatches.length > 1 && detectedMatches.map((match) => (
+                        <button
+                          key={match.courier_code}
+                          type="button"
+                          onClick={() => {
+                            manualOverrideTrackingRef.current = null;
+                            setAutoDetectedForTracking(formData.official_tracking_id.trim());
+                            handleChange({ target: { name: 'service', value: match.service_slug } } as any);
+                          }}
+                          className={`px-2 py-0.5 rounded-full text-[11px] font-medium border transition-colors cursor-pointer ${
+                            formData.service === match.service_slug
+                              ? 'bg-orange-500 text-white border-orange-500'
+                              : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-orange-50 hover:border-orange-200'
+                          }`}
+                        >
+                          {match.service_name}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
                 <div>
                   <label className="block text-sm font-medium text-gray-700 mb-2">Service Through <span className="text-red-500">*</span></label>
@@ -765,7 +892,12 @@ export default function NewShipmentPage() {
                       <input required name="receiver_city" value={formData.receiver_city} onChange={handleChange} className="w-full rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all" />
                     </div>
                     <div>
-                      <label className="block text-sm font-medium text-gray-700 mb-2">Pincode</label>
+                      <label className="block text-sm font-medium text-gray-700 mb-2">
+                        Pincode
+                        {getTrackingMoreCode(formData.service) === 'dpd' && (
+                          <span className="ml-1.5 text-[11px] font-semibold text-orange-600">(Recommended for DPD)</span>
+                        )}
+                      </label>
                       <input name="receiver_pincode" value={formData.receiver_pincode} onChange={handleChange} className="w-full rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all" />
                     </div>
                   </div>

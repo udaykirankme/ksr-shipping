@@ -1,0 +1,432 @@
+import { prisma } from '@/lib/db';
+import { runWithShipmentLock } from '@/lib/concurrency';
+import { getStatusRank } from '@/lib/courier/types';
+import { isCancelledOrReturnedStatus } from '@/lib/courier/normalization';
+import { normalizeNoteForComparison } from '@/lib/courier/identity';
+import { parseCalendarDate } from '@/lib/datetime';
+import { getTrackingMode, getTrackingMoreCode } from '@/lib/courier/registry';
+import {
+  createTracking,
+  getTracking,
+  retrackPackages,
+  TrackingMoreV5Package,
+} from './trackingmore';
+import {
+  normalizeTrackingMorePayload,
+  NormalizedTrackingMorePayload,
+} from '@/lib/courier/trackingmore-normalizer';
+
+export interface TrackingMoreSyncResult {
+  success: boolean;
+  skipped?: boolean;
+  reason?: string;
+  shipment_id?: string;
+  new_events: number;
+  current_status?: string;
+  estimated_delivery?: Date | null;
+  last_sync_at: Date;
+  last_scan_at: Date | null;
+}
+
+function isSameTrackingMoreCheckpoint(
+  existing: { location: string | null; occurred_at: Date; note: string | null },
+  incoming: { location: string; occurred_at: Date; note: string }
+): boolean {
+  if (existing.occurred_at.getTime() !== incoming.occurred_at.getTime()) {
+    return false;
+  }
+  const existingLoc = (existing.location || '').trim().toLowerCase();
+  const incomingLoc = (incoming.location || '').trim().toLowerCase();
+  if (existingLoc !== incomingLoc) {
+    return false;
+  }
+  const existingNote = normalizeNoteForComparison(existing.note);
+  const incomingNote = normalizeNoteForComparison(incoming.note);
+  return (!existingNote && !incomingNote) || existingNote === incomingNote;
+}
+
+function buildCreateOptions(courierCode: string, receiverPincode?: string | null) {
+  const postal = (receiverPincode || '').trim();
+  if (courierCode === 'dpd' && postal) {
+    return { destinationPostalCode: postal };
+  }
+  return undefined;
+}
+
+/**
+ * Persists a normalized TrackingMore V5 payload into Shipment + ShipmentStatusHistory
+ * inside a row-locked PostgreSQL transaction.
+ */
+export async function applyTrackingMoreUpdate(
+  shipmentId: string,
+  normalized: NormalizedTrackingMorePayload
+): Promise<TrackingMoreSyncResult> {
+  const now = new Date();
+
+  return runWithShipmentLock(shipmentId, async () => {
+    return prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "shipments" WHERE id = ${shipmentId}::uuid FOR UPDATE`;
+
+      const freshShipment = await tx.shipment.findUnique({
+        where: { id: shipmentId },
+        include: {
+          history: {
+            orderBy: [{ occurred_at: 'desc' }, { created_at: 'desc' }],
+          },
+        },
+      });
+
+      if (!freshShipment) {
+        throw new Error(`Shipment ${shipmentId} not found during TrackingMore sync.`);
+      }
+
+      // Strict safety guard: never mutate Delhivery direct or manual shipments via TrackingMore
+      if (getTrackingMode(freshShipment.service) !== 'trackingmore') {
+        return {
+          success: true,
+          skipped: true,
+          reason: `Service '${freshShipment.service}' is not in trackingmore mode`,
+          shipment_id: freshShipment.tracking_id,
+          new_events: 0,
+          current_status: freshShipment.current_status,
+          estimated_delivery: freshShipment.estimated_delivery,
+          last_sync_at: freshShipment.updated_at,
+          last_scan_at: freshShipment.history[0]?.occurred_at ?? null,
+        };
+      }
+
+      const currentHistory = [...freshShipment.history];
+      let newEventsInserted = 0;
+
+      for (const cp of normalized.checkpoints) {
+        const duplicate = currentHistory.some((existing) => isSameTrackingMoreCheckpoint(existing, cp));
+        if (duplicate) continue;
+
+        const created = await tx.shipmentStatusHistory.create({
+          data: {
+            shipment_id: freshShipment.id,
+            status: cp.status,
+            location: cp.location || null,
+            note: cp.note,
+            occurred_at: cp.occurred_at,
+          },
+        });
+        currentHistory.push(created);
+        newEventsInserted++;
+      }
+
+      // Re-sort combined history chronologically descending (newest first)
+      currentHistory.sort((a, b) => {
+        const diff = b.occurred_at.getTime() - a.occurred_at.getTime();
+        if (diff !== 0) return diff;
+        return b.created_at.getTime() - a.created_at.getTime();
+      });
+
+      const chronologicallyLatest = currentHistory[0] ?? null;
+
+      // Resolve highest milestone achieved across all history
+      let highestAchievedEvent = chronologicallyLatest;
+      for (const evt of currentHistory) {
+        if (!highestAchievedEvent) {
+          highestAchievedEvent = evt;
+          continue;
+        }
+        const currentRank = getStatusRank(highestAchievedEvent.status, highestAchievedEvent.note);
+        const evtRank = getStatusRank(evt.status, evt.note);
+        if (evtRank > currentRank) {
+          highestAchievedEvent = evt;
+        } else if (
+          evtRank === currentRank &&
+          evt.occurred_at.getTime() > highestAchievedEvent.occurred_at.getTime() &&
+          (evtRank < 100 || evt.status === highestAchievedEvent.status)
+        ) {
+          highestAchievedEvent = evt;
+        }
+      }
+
+      const updateData: Record<string, unknown> = {
+        updated_at: now,
+      };
+      let hasMeaningfulChange = newEventsInserted > 0;
+
+      const existingRank = getStatusRank(freshShipment.current_status, freshShipment.customer_update);
+      const historyRank = highestAchievedEvent
+        ? getStatusRank(highestAchievedEvent.status, highestAchievedEvent.note)
+        : 0;
+      const overallRank = getStatusRank(normalized.current_status);
+
+      let candidateStatus = highestAchievedEvent?.status || freshShipment.current_status;
+      let candidateRank = historyRank;
+      if (overallRank > candidateRank) {
+        candidateStatus = String(normalized.current_status);
+        candidateRank = overallRank;
+      }
+
+      const isExistingDelivered = freshShipment.current_status.trim().toLowerCase() === 'delivered';
+      const allowTerminalOverride =
+        !isExistingDelivered ||
+        candidateStatus === 'Delivered' ||
+        isCancelledOrReturnedStatus(candidateStatus);
+
+      if (
+        allowTerminalOverride &&
+        (candidateRank > existingRank ||
+          (candidateRank === existingRank &&
+            candidateStatus !== freshShipment.current_status &&
+            candidateRank < 100))
+      ) {
+        updateData.current_status = candidateStatus;
+        hasMeaningfulChange = true;
+
+        if (candidateStatus === 'Delivered' && !freshShipment.delivered_at) {
+          updateData.delivered_at =
+            normalized.delivery_date ||
+            highestAchievedEvent?.occurred_at ||
+            normalized.last_scan_at ||
+            now;
+        }
+
+        if (isCancelledOrReturnedStatus(candidateStatus)) {
+          updateData.profit = 0;
+        } else if (isCancelledOrReturnedStatus(freshShipment.current_status)) {
+          const received = Number(freshShipment.received_amount) || 0;
+          const paid = Number(freshShipment.paid_amount) || 0;
+          const misc = Number((freshShipment as any).miscellaneous_charges) || 0;
+          updateData.profit = Math.round((received - paid - misc) * 100) / 100;
+        }
+      }
+
+      const nextLocation = chronologicallyLatest?.location || normalized.current_location;
+      if (nextLocation && nextLocation !== freshShipment.current_location) {
+        updateData.current_location = nextLocation;
+        hasMeaningfulChange = true;
+      }
+
+      if (normalized.estimated_delivery) {
+        const parsedEdd = parseCalendarDate(normalized.estimated_delivery);
+        const existingEdd = freshShipment.estimated_delivery
+          ? parseCalendarDate(freshShipment.estimated_delivery)
+          : null;
+        if (parsedEdd && (!existingEdd || parsedEdd.getTime() !== existingEdd.getTime())) {
+          updateData.estimated_delivery = parsedEdd;
+          hasMeaningfulChange = true;
+        }
+      }
+
+      if (hasMeaningfulChange) {
+        updateData.version = { increment: 1 };
+      }
+
+      await tx.shipment.update({
+        where: { id: freshShipment.id },
+        data: updateData,
+      });
+
+      const lastScanAt = chronologicallyLatest?.occurred_at ?? normalized.last_scan_at ?? null;
+
+      return {
+        success: true,
+        shipment_id: freshShipment.tracking_id,
+        new_events: newEventsInserted,
+        current_status: (updateData.current_status as string) || freshShipment.current_status,
+        estimated_delivery:
+          (updateData.estimated_delivery as Date | undefined) || freshShipment.estimated_delivery,
+        last_sync_at: now,
+        last_scan_at: lastScanAt,
+      };
+    }, {
+      maxWait: 10000,
+      timeout: 10000,
+    });
+  });
+}
+
+/**
+ * Fetches latest V5 tracking data from TrackingMore for a shipment and applies it.
+ * Cleanly no-ops if TRACKINGMORE_API_KEY is unset or package is still pending/querying.
+ */
+export async function syncShipmentWithTrackingMore(
+  shipmentId: string,
+  options?: { createIfMissing?: boolean }
+): Promise<TrackingMoreSyncResult> {
+  const now = new Date();
+  const shipment = await prisma.shipment.findUnique({
+    where: { id: shipmentId },
+    select: {
+      id: true,
+      tracking_id: true,
+      official_tracking_id: true,
+      service: true,
+      receiver_pincode: true,
+      current_status: true,
+      estimated_delivery: true,
+      updated_at: true,
+      history: {
+        orderBy: [{ occurred_at: 'desc' }, { created_at: 'desc' }],
+        take: 1,
+        select: { occurred_at: true },
+      },
+    },
+  });
+
+  if (!shipment) {
+    throw new Error(`Shipment with ID ${shipmentId} not found.`);
+  }
+
+  if (getTrackingMode(shipment.service) !== 'trackingmore') {
+    return {
+      success: true,
+      skipped: true,
+      reason: 'Not a TrackingMore-backed service',
+      shipment_id: shipment.tracking_id,
+      new_events: 0,
+      current_status: shipment.current_status,
+      estimated_delivery: shipment.estimated_delivery,
+      last_sync_at: shipment.updated_at,
+      last_scan_at: shipment.history[0]?.occurred_at ?? null,
+    };
+  }
+
+  const officialTrackingId = (shipment.official_tracking_id || '').trim();
+  const courierCode = getTrackingMoreCode(shipment.service);
+  if (!officialTrackingId || !courierCode) {
+    return {
+      success: true,
+      skipped: true,
+      reason: 'Missing official_tracking_id or courier_code',
+      shipment_id: shipment.tracking_id,
+      new_events: 0,
+      current_status: shipment.current_status,
+      estimated_delivery: shipment.estimated_delivery,
+      last_sync_at: shipment.updated_at,
+      last_scan_at: shipment.history[0]?.occurred_at ?? null,
+    };
+  }
+
+  if (!(process.env.TRACKINGMORE_API_KEY || '').trim()) {
+    return {
+      success: true,
+      skipped: true,
+      reason: 'TRACKINGMORE_API_KEY not configured',
+      shipment_id: shipment.tracking_id,
+      new_events: 0,
+      current_status: shipment.current_status,
+      estimated_delivery: shipment.estimated_delivery,
+      last_sync_at: shipment.updated_at,
+      last_scan_at: shipment.history[0]?.occurred_at ?? null,
+    };
+  }
+
+  let trackingItem: TrackingMoreV5Package | null = await getTracking(officialTrackingId, courierCode);
+
+  if (!trackingItem && options?.createIfMissing) {
+    const createRes = await createTracking(
+      officialTrackingId,
+      courierCode,
+      buildCreateOptions(courierCode, shipment.receiver_pincode)
+    );
+    trackingItem = createRes.tracking;
+  }
+
+  if (!trackingItem) {
+    // Touch updated_at to record last sync attempt timestamp even when async import is still pending
+    await prisma.shipment.update({
+      where: { id: shipment.id },
+      data: { updated_at: now },
+    });
+    return {
+      success: true,
+      shipment_id: shipment.tracking_id,
+      new_events: 0,
+      current_status: shipment.current_status,
+      estimated_delivery: shipment.estimated_delivery,
+      last_sync_at: now,
+      last_scan_at: shipment.history[0]?.occurred_at ?? null,
+    };
+  }
+
+  // Trigger V5 retrack cleanly when package is flagged prolonged_no_info or prolonged_info_gap
+  const subStatus = (trackingItem.sub_status || '').trim().toLowerCase();
+  if (
+    trackingItem.id &&
+    (subStatus === 'prolonged_no_info' || subStatus === 'prolonged_info_gap')
+  ) {
+    await retrackPackages([trackingItem.id]);
+  }
+
+  const normalized = normalizeTrackingMorePayload(trackingItem, officialTrackingId);
+  return applyTrackingMoreUpdate(shipment.id, normalized);
+}
+
+/**
+ * Registers a shipment with TrackingMore V5 (POST /v5/packages/import) and syncs any
+ * immediately available checkpoints via search. Gracefully handles async pending/querying states.
+ */
+export async function registerAndSyncTrackingMore(shipmentId: string): Promise<TrackingMoreSyncResult | null> {
+  try {
+    if (!(process.env.TRACKINGMORE_API_KEY || '').trim()) {
+      return null;
+    }
+
+    const shipment = await prisma.shipment.findUnique({
+      where: { id: shipmentId },
+      select: {
+        id: true,
+        tracking_id: true,
+        official_tracking_id: true,
+        service: true,
+        receiver_pincode: true,
+        current_status: true,
+        estimated_delivery: true,
+        history: {
+          orderBy: [{ occurred_at: 'desc' }, { created_at: 'desc' }],
+          take: 1,
+          select: { occurred_at: true },
+        },
+      },
+    });
+
+    if (!shipment || getTrackingMode(shipment.service) !== 'trackingmore') {
+      return null;
+    }
+
+    const officialTrackingId = (shipment.official_tracking_id || '').trim();
+    const courierCode = getTrackingMoreCode(shipment.service);
+    if (!officialTrackingId || !courierCode) {
+      return null;
+    }
+
+    const createRes = await createTracking(
+      officialTrackingId,
+      courierCode,
+      buildCreateOptions(courierCode, shipment.receiver_pincode)
+    );
+
+    const trackingItem =
+      createRes.tracking ||
+      (createRes.ok ? await getTracking(officialTrackingId, courierCode) : null);
+
+    if (!trackingItem) {
+      const now = new Date();
+      await prisma.shipment.update({
+        where: { id: shipment.id },
+        data: { updated_at: now },
+      });
+      return {
+        success: createRes.ok,
+        shipment_id: shipment.tracking_id,
+        new_events: 0,
+        current_status: shipment.current_status,
+        estimated_delivery: shipment.estimated_delivery,
+        last_sync_at: now,
+        last_scan_at: shipment.history[0]?.occurred_at ?? null,
+      };
+    }
+
+    const normalized = normalizeTrackingMorePayload(trackingItem, officialTrackingId);
+    return await applyTrackingMoreUpdate(shipment.id, normalized);
+  } catch (err: any) {
+    console.warn(`[TrackingMore V5] registerAndSyncTrackingMore failed for ${shipmentId}: ${err?.message || 'Unknown error'}`);
+    return null;
+  }
+}

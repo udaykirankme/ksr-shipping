@@ -15,6 +15,13 @@ import { formatCurrency, formatDate } from "@/lib/format";
 import { useConfirm } from "@/components/ui/confirm-modal";
 import { NavigationProgress } from "@/components/ui/navigation-progress";
 import { cn } from "@/lib/utils";
+import { TrackingAlertModal } from "@/components/admin/TrackingAlertModal";
+import {
+  TrackingAlertItem,
+  clearSnoozedTrackingAlerts,
+  getSnoozedAlertKeys,
+  snoozeTrackingAlertKey,
+} from "@/lib/courier/tracking-alerts";
 
 interface ShipmentData {
   id: string;
@@ -93,6 +100,37 @@ export function ShipmentListClient({
   const skipInitialFetch = useRef(hasInitialData);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const [trackingAlerts, setTrackingAlerts] = useState<TrackingAlertItem[]>([]);
+  const [snoozedAlertKeys, setSnoozedAlertKeys] = useState<Set<string>>(() => getSnoozedAlertKeys());
+  const [alertModalOpen, setAlertModalOpen] = useState(false);
+  const autoOpenedAlertModalRef = useRef(false);
+
+  const visibleTrackingAlerts = trackingAlerts.filter(
+    (item) => !snoozedAlertKeys.has(item.snoozeKey)
+  );
+  const hasSnoozedTrackingAlerts =
+    trackingAlerts.some((item) => snoozedAlertKeys.has(item.snoozeKey)) || snoozedAlertKeys.size > 0;
+
+  const loadTrackingAlerts = useCallback(async (autoOpenIfNew = false) => {
+    try {
+      const res = await shipmentService.getTrackingAlerts();
+      const alerts = Array.isArray(res?.alerts) ? res.alerts : [];
+      setTrackingAlerts(alerts);
+      const currentSnoozed = getSnoozedAlertKeys();
+      setSnoozedAlertKeys(currentSnoozed);
+      const unSnoozed = alerts.filter((item) => !currentSnoozed.has(item.snoozeKey));
+      if (autoOpenIfNew && !autoOpenedAlertModalRef.current && unSnoozed.length > 0) {
+        autoOpenedAlertModalRef.current = true;
+        setAlertModalOpen(true);
+      }
+    } catch {
+      // Fail gracefully without noisy errors if tracking alerts are unavailable
+    }
+  }, []);
+
+  useEffect(() => {
+    loadTrackingAlerts(true);
+  }, [loadTrackingAlerts]);
 
   useEffect(() => {
     setStatusFilter(normalizeStatusToFilterValue(searchParams.get('stage'), searchParams.get('status')));
@@ -381,6 +419,35 @@ const handleStatusFilterChange = (val: string) => {
         </div>
 
         <div className="flex items-center justify-start sm:justify-end gap-2 sm:gap-2.5 w-full sm:w-auto flex-wrap sm:flex-nowrap">
+          {visibleTrackingAlerts.length > 0 ? (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setAlertModalOpen(true)}
+              className="gap-1.5 shrink-0 h-9 sm:h-10 px-3 sm:px-3.5 text-xs sm:text-sm border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 hover:text-amber-900"
+              title="View shipments needing tracking attention"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
+              <span>{visibleTrackingAlerts.length} Alert{visibleTrackingAlerts.length === 1 ? "" : "s"}</span>
+            </Button>
+          ) : hasSnoozedTrackingAlerts ? (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                clearSnoozedTrackingAlerts();
+                setSnoozedAlertKeys(new Set());
+                loadTrackingAlerts(false);
+                setAlertModalOpen(true);
+              }}
+              className="gap-1.5 shrink-0 h-9 sm:h-10 px-3 text-xs sm:text-sm text-gray-600"
+              title="Reset dismissed tracking alerts"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0 text-gray-400" />
+              <span className="hidden sm:inline">Reset Dismissed Alerts</span>
+              <span className="sm:hidden">Alerts</span>
+            </Button>
+          ) : null}
           <Button 
             variant="outline" 
             size="sm"
@@ -774,6 +841,37 @@ const handleStatusFilterChange = (val: string) => {
           )}
         </div>
       </div>
+
+      <TrackingAlertModal
+        open={alertModalOpen}
+        alerts={visibleTrackingAlerts}
+        hasSnoozedAlerts={hasSnoozedTrackingAlerts}
+        onClose={() => setAlertModalOpen(false)}
+        onRetrySync={async (shipmentId) => {
+          await shipmentService.syncTracking(shipmentId);
+          await Promise.all([loadTrackingAlerts(false), handleRefresh()]);
+        }}
+        onChangeCarrier={(alert) => {
+          setAlertModalOpen(false);
+          router.push(`/admin/dashboard/shipments/${alert.shipment.id}?action=edit-carrier`);
+        }}
+        onUpdateManually={(alert) => {
+          setAlertModalOpen(false);
+          router.push(`/admin/dashboard/shipments/${alert.shipment.id}?action=manual-update`);
+        }}
+        onSnooze={(snoozeKey) => {
+          snoozeTrackingAlertKey(snoozeKey);
+          const next = getSnoozedAlertKeys();
+          setSnoozedAlertKeys(next);
+          if (trackingAlerts.every((item) => next.has(item.snoozeKey))) {
+            setAlertModalOpen(false);
+          }
+        }}
+        onResetSnoozed={() => {
+          clearSnoozedTrackingAlerts();
+          setSnoozedAlertKeys(new Set());
+        }}
+      />
     </div>
   );
 }

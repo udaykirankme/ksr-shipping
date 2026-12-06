@@ -10,7 +10,11 @@ const app = express();
 app.set('etag', false);
 app.disable('x-powered-by');
 
-app.use(express.json());
+app.use(express.json({
+  verify: (req: express.Request & { rawBody?: Buffer }, _res, buf) => {
+    req.rawBody = buf;
+  }
+}));
 app.use(cookieParser());
 
 app.use((_req, res, next) => {

@@ -1,4 +1,8 @@
+import crypto from 'crypto';
 import { isCancelledOrReturnedStatus } from '@/lib/courier/normalization';
+import { getTrackingMode } from '@/lib/courier/registry';
+import { normalizeTrackingMorePayload } from '@/lib/courier/trackingmore-normalizer';
+import { applyTrackingMoreUpdate } from '@/server/services/trackingmore-sync';
 import { Router, Request, Response, NextFunction } from 'express';
 import { prisma } from '@/lib/db';
 import { parseBusinessDateTime, parseCalendarDate } from '@/lib/datetime';
@@ -513,6 +517,119 @@ router.post('/delhivery/b2b', verifyWebhookAuth('b2b'), async (req: Request, res
   } catch (error) {
     console.error('[Webhook B2B] Unhandled error:', error);
     res.status(500).json({ success: false, message: 'Internal Server Error' });
+  }
+});
+
+// ============================================================================
+// TrackingMore Webhook Route
+// ============================================================================
+function safeTimingEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function verifyTrackingMoreWebhookSignature(
+  req: Request & { rawBody?: Buffer },
+  payload: any,
+  secret: string
+): boolean {
+  const getHeader = (name: string): string => {
+    const raw = req.headers[name.toLowerCase()];
+    return (Array.isArray(raw) ? raw[0] : raw || '').trim();
+  };
+
+  const version = getHeader('version');
+  const timestamp = getHeader('timestamp');
+  const signature = getHeader('signature');
+
+  if (version !== '5' || !timestamp || !signature) {
+    return false;
+  }
+
+  const rawBody = req.rawBody
+    ? req.rawBody.toString('utf8')
+    : typeof req.body === 'string'
+      ? req.body
+      : JSON.stringify(payload || {});
+
+  const expectedHex = crypto
+    .createHmac('sha256', secret)
+    .update(`${timestamp}.${rawBody}`)
+    .digest('hex')
+    .toLowerCase();
+
+  return safeTimingEqual(signature.toLowerCase(), expectedHex);
+}
+
+router.post(['/trackingmore', '/trackingmore/'], async (req: Request & { rawBody?: Buffer }, res: Response) => {
+  try {
+    let payload = req.body;
+    if (typeof payload === 'string') {
+      try {
+        payload = JSON.parse(payload);
+      } catch {
+        return res.status(200).json({ success: true, message: 'Ignored: invalid JSON payload' });
+      }
+    }
+
+    const webhookSecret = (process.env.TRACKINGMORE_WEBHOOK_SECRET || '').trim();
+    if (webhookSecret) {
+      if (!verifyTrackingMoreWebhookSignature(req, payload, webhookSecret)) {
+        console.warn('[Webhook TrackingMore V5] Unauthorized attempt: invalid or missing V5 signature.');
+        return res.status(401).json({ success: false, message: 'Unauthorized' });
+      }
+    }
+
+    const packages: any[] = Array.isArray(payload?.data)
+      ? payload.data
+      : payload?.data && typeof payload.data === 'object'
+        ? [payload.data]
+        : payload && typeof payload === 'object' && payload.tracking_number
+          ? [payload]
+          : [];
+
+    if (packages.length === 0) {
+      return res.status(200).json({ success: true, message: 'Event ignored (No package data)' });
+    }
+
+    let processedCount = 0;
+
+    for (const item of packages) {
+      const trackingNumber = String(item?.tracking_number || '').trim();
+      if (!trackingNumber) continue;
+
+      const shipment = await prisma.shipment.findUnique({
+        where: { official_tracking_id: trackingNumber },
+        select: { id: true, service: true },
+      });
+
+      if (!shipment) {
+        continue;
+      }
+
+      const mode = getTrackingMode(shipment.service);
+      if (mode === 'delhivery_direct') {
+        console.warn(`[Webhook TrackingMore V5] Ignored event for delhivery_direct shipment ${trackingNumber}.`);
+        continue;
+      }
+      if (mode !== 'trackingmore') {
+        continue;
+      }
+
+      const normalized = normalizeTrackingMorePayload(item, trackingNumber);
+      await applyTrackingMoreUpdate(shipment.id, normalized);
+      processedCount++;
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: processedCount > 0 ? 'Event processed' : 'Event ignored',
+    });
+  } catch (error: any) {
+    console.error('[Webhook TrackingMore V5] Error:', error?.message || error);
+    return res.status(200).json({ success: true, message: 'Event acknowledged' });
   }
 });
 

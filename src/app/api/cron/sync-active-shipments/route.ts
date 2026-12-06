@@ -2,6 +2,13 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { syncTracking } from '@/lib/courier/sync';
 import { DYNAMIC_EDD_KEYS, extractFirstValidCalendarDate } from '@/lib/courier/date-extraction';
+import { getTrackingMode } from '@/lib/courier/registry';
+import { isCancelledOrReturnedStatus } from '@/lib/courier/normalization';
+import { syncShipmentWithTrackingMore } from '@/server/services/trackingmore-sync';
+
+const TRACKINGMORE_RECONCILE_MIN_AGE_MS = 60 * 60 * 1000; // 1 hour backup reconcile interval
+const TRACKINGMORE_THROTTLE_MS = 150;
+const TRACKINGMORE_BATCH_LIMIT = 25;
 
 // Next.js config for Vercel Cron
 // Optionally you can set maxDuration if this is a long-running job.
@@ -108,24 +115,69 @@ export async function GET(req: NextRequest) {
       select: {
         id: true,
         tracking_id: true,
-      }
+        service: true,
+        current_status: true,
+        updated_at: true,
+      },
+      orderBy: {
+        updated_at: 'asc',
+      },
     });
 
     console.log(`[CRON] Found ${activeShipments.length} active shipments to synchronize.`);
 
     let successCount = 0;
     let failCount = 0;
+    let trackingMorePolled = 0;
+    const hasTrackingMoreKey = Boolean((process.env.TRACKINGMORE_API_KEY || '').trim());
 
     // 2. Process them in controlled batches
     // (Doing sequentially here to avoid rate-limiting the courier APIs prematurely)
     for (const shipment of activeShipments) {
-      try {
-        await syncTracking(shipment.id);
-        successCount++;
-      } catch (err: any) {
-        console.error(`[CRON] Failed to sync shipment ${shipment.tracking_id}:`, err.message);
-        failCount++;
-        // 5. Continue processing other shipments if one fails.
+      if (
+        shipment.current_status?.trim().toLowerCase() === 'delivered' ||
+        isCancelledOrReturnedStatus(shipment.current_status)
+      ) {
+        continue;
+      }
+
+      const mode = getTrackingMode(shipment.service);
+
+      if (mode === 'delhivery_direct') {
+        try {
+          await syncTracking(shipment.id);
+          successCount++;
+        } catch (err: any) {
+          console.error(`[CRON] Failed to sync shipment ${shipment.tracking_id}:`, err.message);
+          failCount++;
+          // 5. Continue processing other shipments if one fails.
+        }
+        continue;
+      }
+
+      if (mode === 'trackingmore') {
+        if (!hasTrackingMoreKey) {
+          continue;
+        }
+        if (trackingMorePolled >= TRACKINGMORE_BATCH_LIMIT) {
+          continue;
+        }
+        const ageMs = Date.now() - shipment.updated_at.getTime();
+        if (ageMs < TRACKINGMORE_RECONCILE_MIN_AGE_MS) {
+          continue;
+        }
+
+        try {
+          if (trackingMorePolled > 0) {
+            await new Promise((resolve) => setTimeout(resolve, TRACKINGMORE_THROTTLE_MS));
+          }
+          await syncShipmentWithTrackingMore(shipment.id, { createIfMissing: true });
+          trackingMorePolled++;
+          successCount++;
+        } catch (err: any) {
+          console.error(`[CRON] Failed TrackingMore reconcile for ${shipment.tracking_id}:`, err.message);
+          failCount++;
+        }
       }
     }
 

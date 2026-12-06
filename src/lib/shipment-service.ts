@@ -144,5 +144,52 @@ export const shipmentService = {
       method: 'POST',
       credentials: 'include'
     });
+  },
+
+  async detectCarrier(trackingNumber: string): Promise<{
+    trackingNumber: string;
+    matches: Array<{
+      courier_code: string;
+      courier_name: string;
+      service_slug: string;
+      service_name: string;
+    }>;
+  }> {
+    const res = await apiFetch(`${API_BASE}/tracking/detect-carrier`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ trackingNumber })
+    });
+    return res as {
+      trackingNumber: string;
+      matches: Array<{
+        courier_code: string;
+        courier_name: string;
+        service_slug: string;
+        service_name: string;
+      }>;
+    };
+  },
+
+  async getTrackingAlerts(): Promise<{
+    thresholds: {
+      domesticNoDataDays: number;
+      internationalNoDataDays: number;
+      stalledTransitDays: number;
+    };
+    alerts: any[];
+  }> {
+    const res = await apiFetch(`${API_BASE}/tracking/alerts`, {
+      credentials: 'include'
+    });
+    return res as {
+      thresholds: {
+        domesticNoDataDays: number;
+        internationalNoDataDays: number;
+        stalledTransitDays: number;
+      };
+      alerts: any[];
+    };
   }
 };

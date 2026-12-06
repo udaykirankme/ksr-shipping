@@ -4,12 +4,20 @@ import { SettingsService } from "@/lib/settings-service";
 import { toast } from "sonner";
 import { usePushNotifications } from "@/lib/use-push-notifications";
 import { apiFetch, API_HOST } from "@/lib/api-client";
+import {
+  DEFAULT_TRACKING_ALERT_THRESHOLDS,
+  TRACKING_ALERT_SETTING_KEYS,
+  parseTrackingAlertThresholds,
+} from "@/lib/courier/tracking-alerts";
 
 export default function NotificationsTab() {
   const { isSupported, permission, subscription, subscribe, unsubscribe } = usePushNotifications();
   const [localSettings, setLocalSettings] = useState({
     notifyQuoteRequest: true,
     notifyContactMessage: true,
+    domesticNoDataDays: String(DEFAULT_TRACKING_ALERT_THRESHOLDS.domesticNoDataDays),
+    internationalNoDataDays: String(DEFAULT_TRACKING_ALERT_THRESHOLDS.internationalNoDataDays),
+    stalledTransitDays: String(DEFAULT_TRACKING_ALERT_THRESHOLDS.stalledTransitDays),
   });
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -22,9 +30,13 @@ export default function NotificationsTab() {
     try {
       setLoading(true);
       const data = await SettingsService.getSettings();
+      const thresholds = parseTrackingAlertThresholds(data);
       setLocalSettings({
         notifyQuoteRequest: data.notify_quote_request !== 'false',
         notifyContactMessage: data.notify_contact_message !== 'false',
+        domesticNoDataDays: String(thresholds.domesticNoDataDays),
+        internationalNoDataDays: String(thresholds.internationalNoDataDays),
+        stalledTransitDays: String(thresholds.stalledTransitDays),
       });
     } catch {
       toast.error("Unable to load notification settings.");
@@ -35,11 +47,30 @@ export default function NotificationsTab() {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    const parsePositiveDays = (raw: string): number | null => {
+      const trimmed = raw.trim();
+      if (!/^\d+$/.test(trimmed)) return null;
+      const n = Number(trimmed);
+      return Number.isInteger(n) && n >= 1 ? n : null;
+    };
+
+    const domesticDays = parsePositiveDays(localSettings.domesticNoDataDays);
+    const internationalDays = parsePositiveDays(localSettings.internationalNoDataDays);
+    const stalledDays = parsePositiveDays(localSettings.stalledTransitDays);
+
+    if (domesticDays === null || internationalDays === null || stalledDays === null) {
+      toast.error("All tracking alert thresholds must be whole numbers of at least 1 day.");
+      return;
+    }
+
     try {
       setSaving(true);
       await SettingsService.updateSettings({
         notify_quote_request: localSettings.notifyQuoteRequest.toString(),
         notify_contact_message: localSettings.notifyContactMessage.toString(),
+        [TRACKING_ALERT_SETTING_KEYS.domesticNoDataDays]: String(domesticDays),
+        [TRACKING_ALERT_SETTING_KEYS.internationalNoDataDays]: String(internationalDays),
+        [TRACKING_ALERT_SETTING_KEYS.stalledTransitDays]: String(stalledDays),
       });
       toast.success("Notification preferences saved");
     } catch {
@@ -89,6 +120,62 @@ export default function NotificationsTab() {
             <div className="ml-3 text-sm">
               <label htmlFor="notifyContactMessage" className="font-medium text-gray-700">Contact Message Notifications</label>
               <p className="text-gray-700">Receive a notification when a new contact message is received.</p>
+            </div>
+          </div>
+        </div>
+
+        <div className="border-t border-gray-200 pt-6 space-y-4">
+          <div>
+            <h3 className="text-base font-medium text-gray-900">Tracking Alert Thresholds</h3>
+            <p className="text-sm text-gray-600">
+              Configure how many days before the admin flags shipments with no tracking data or stalled transit updates.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div>
+              <label htmlFor="domesticNoDataDays" className="block text-sm font-medium text-gray-700">
+                Domestic No-Data (days)
+              </label>
+              <input
+                id="domesticNoDataDays"
+                type="number"
+                min={1}
+                step={1}
+                value={localSettings.domesticNoDataDays}
+                onChange={(e) => setLocalSettings(prev => ({ ...prev, domesticNoDataDays: e.target.value }))}
+                className="mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 text-sm text-gray-900 shadow-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="internationalNoDataDays" className="block text-sm font-medium text-gray-700">
+                International No-Data (days)
+              </label>
+              <input
+                id="internationalNoDataDays"
+                type="number"
+                min={1}
+                step={1}
+                value={localSettings.internationalNoDataDays}
+                onChange={(e) => setLocalSettings(prev => ({ ...prev, internationalNoDataDays: e.target.value }))}
+                className="mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 text-sm text-gray-900 shadow-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="stalledTransitDays" className="block text-sm font-medium text-gray-700">
+                Stalled In-Transit (days)
+              </label>
+              <input
+                id="stalledTransitDays"
+                type="number"
+                min={1}
+                step={1}
+                value={localSettings.stalledTransitDays}
+                onChange={(e) => setLocalSettings(prev => ({ ...prev, stalledTransitDays: e.target.value }))}
+                className="mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 text-sm text-gray-900 shadow-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+              />
             </div>
           </div>
         </div>

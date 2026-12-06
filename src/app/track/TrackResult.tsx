@@ -30,7 +30,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import { cn } from "@/lib/utils";
 import Link from "next/link";
 import { business } from "@/lib/config/business";
-import { aggregateTrackingHistory, isDelhiveryService } from "@/lib/courier/aggregation";
+import { aggregateTrackingHistory } from "@/lib/courier/aggregation";
 import { isInternalCourierCode } from "@/lib/courier/identity";
 import {
   isExceptionStatus,
@@ -58,11 +58,9 @@ interface TrackingData {
   sender_city?: string | null;
   receiver_city?: string | null;
   booked_date?: string | null;
-  medium?: string | null;
   num_packages?: number | null;
-  service?: string | null;
-  service_through?: string | null;
-  courier?: string | null;
+  isDelhivery?: boolean;
+  isAir?: boolean;
   current_location?: string | null;
   history: TrackingHistoryEvent[];
   customer_update?: string | null;
@@ -105,14 +103,11 @@ const getStatusColor = (status: string) => {
 };
 
 const isAirShipment = (data: TrackingData): boolean => {
-  const m = (data.medium || "").toLowerCase();
-  const st = (data.service_through || "").toLowerCase();
-  const s = (data.service || "").toLowerCase();
+  if (typeof data.isAir === "boolean") {
+    return data.isAir;
+  }
   const cu = (data.customer_update || "").toLowerCase();
   return (
-    m === "air" ||
-    st === "air" ||
-    s.includes("air") ||
     cu.includes("through air") ||
     cu.includes("by air")
   );
@@ -530,10 +525,7 @@ export default function TrackResult({
     };
   }, [trackingId, initialData, searchedId]);
 
-  const isDelhivery = useMemo(() => {
-    if (!data) return false;
-    return isDelhiveryService(data.service, data.service_through, data.courier);
-  }, [data?.service, data?.service_through, data?.courier]);
+  const isDelhivery = Boolean(data?.isDelhivery);
 
   const isAir = useMemo(() => (data ? isAirShipment(data) : false), [data]);
 
@@ -773,9 +765,6 @@ export default function TrackResult({
     return aggregateTrackingHistory(data.history, {
       maxShipmentPackages: data.num_packages || undefined,
       isDelhivery,
-      service: data.service,
-      serviceThrough: data.service_through,
-      courier: data.courier,
     });
   }, [data, isDelhivery]);
 

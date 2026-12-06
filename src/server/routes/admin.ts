@@ -11,6 +11,21 @@ import { revalidatePath } from 'next/cache';
 import { isDelhiveryService } from '@/lib/courier/aggregation';
 import { isCancelledOrReturnedStatus } from '@/lib/courier/normalization';
 import { DYNAMIC_EDD_KEYS, extractFirstValidCalendarDate } from '@/lib/courier/date-extraction';
+import {
+  detectTrackingMoreCarrier,
+  getTrackingMode,
+  getTrackingMoreCode,
+  normalizeServiceSlug,
+} from '@/lib/courier/registry';
+import {
+  registerAndSyncTrackingMore,
+  syncShipmentWithTrackingMore,
+} from '@/server/services/trackingmore-sync';
+import {
+  TRACKING_ALERT_SETTING_KEYS,
+  evaluateTrackingAlert,
+  parseTrackingAlertThresholds,
+} from '@/lib/courier/tracking-alerts';
 
 function safeRevalidateShipments() {
   try {
@@ -238,10 +253,135 @@ router.patch('/shipments/:id/financials', async (req, res) => {
   }
 });
 
+router.post('/tracking/detect-carrier', async (req, res) => {
+  try {
+    const rawNumber = req.body?.trackingNumber ?? req.body?.tracking_number;
+    const trackingNumber = typeof rawNumber === 'string' ? rawNumber.trim() : '';
+
+    if (!trackingNumber) {
+      return res.status(400).json({ success: false, message: 'Tracking number is required' });
+    }
+
+    const detected = await detectTrackingMoreCarrier(trackingNumber);
+    const dbServices = await prisma.service.findMany({
+      where: { is_enabled: true },
+      select: { name: true, slug: true },
+    });
+
+    const dbByNormalized = new Map<string, { name: string; slug: string }>();
+    for (const svc of dbServices) {
+      dbByNormalized.set(normalizeServiceSlug(svc.slug), svc);
+      dbByNormalized.set(normalizeServiceSlug(svc.name), svc);
+    }
+
+    const matches = detected.map((item) => {
+      const dbMatch = dbByNormalized.get(normalizeServiceSlug(item.service_slug));
+      return {
+        courier_code: item.courier_code,
+        courier_name: item.courier_name,
+        service_slug: dbMatch?.slug || item.service_slug,
+        service_name: dbMatch?.name || item.display_name,
+      };
+    });
+
+    return res.json({
+      success: true,
+      data: {
+        trackingNumber,
+        matches,
+      },
+    });
+  } catch (err: any) {
+    console.error('[Admin Detect Carrier Error]:', err?.message || err);
+    return res.status(500).json({ success: false, message: 'Failed to detect carrier' });
+  }
+});
+
+router.get('/tracking/alerts', async (_req, res) => {
+  try {
+    const settingRows = await prisma.systemSetting.findMany({
+      where: {
+        key: {
+          in: [
+            TRACKING_ALERT_SETTING_KEYS.domesticNoDataDays,
+            TRACKING_ALERT_SETTING_KEYS.internationalNoDataDays,
+            TRACKING_ALERT_SETTING_KEYS.stalledTransitDays,
+          ],
+        },
+      },
+      select: { key: true, value: true },
+    });
+
+    const settingsMap = settingRows.reduce<Record<string, string>>((acc, row) => {
+      acc[row.key] = row.value;
+      return acc;
+    }, {});
+
+    const thresholds = parseTrackingAlertThresholds(settingsMap);
+
+    const candidateShipments = await prisma.shipment.findMany({
+      where: {
+        is_active: true,
+        current_status: { not: 'Delivered' },
+        official_tracking_id: { not: null },
+        service: { not: null },
+      },
+      select: {
+        id: true,
+        tracking_id: true,
+        official_tracking_id: true,
+        service: true,
+        shipment_type: true,
+        current_status: true,
+        sender_name: true,
+        receiver_name: true,
+        sender_city: true,
+        receiver_city: true,
+        destination: true,
+        receiver_pincode: true,
+        created_at: true,
+        history: {
+          orderBy: [{ occurred_at: 'desc' }, { created_at: 'desc' }],
+          select: {
+            status: true,
+            occurred_at: true,
+            updated_by: true,
+          },
+        },
+      },
+    });
+
+    const nowMs = Date.now();
+    const alerts = candidateShipments
+      .map((s) => evaluateTrackingAlert(s, thresholds, nowMs))
+      .filter((item): item is NonNullable<typeof item> => item !== null)
+      .sort((a, b) => b.ageMs - a.ageMs);
+
+    return res.json({
+      success: true,
+      data: {
+        thresholds,
+        alerts,
+      },
+    });
+  } catch (err: any) {
+    console.error('[Admin Tracking Alerts Error]:', err?.message || err);
+    return res.status(500).json({ success: false, message: 'Failed to evaluate tracking alerts' });
+  }
+});
+
 router.post('/shipments/:id/sync', async (req, res) => {
   try {
-    const { syncTracking } = await import('@/lib/courier/sync');
-    const result = await syncTracking(req.params.id);
+    const existing = await prisma.shipment.findUnique({
+      where: { id: req.params.id },
+      select: { service: true },
+    });
+
+    const result =
+      existing && getTrackingMode(existing.service) === 'trackingmore'
+        ? await syncShipmentWithTrackingMore(req.params.id, { createIfMissing: true })
+        : await (await import('@/lib/courier/sync')).syncTracking(req.params.id);
+
     safeRevalidateShipments();
     res.json({ success: true, data: result });
   } catch (err: any) {
@@ -672,6 +812,23 @@ router.post('/shipments', async (req, res) => {
       }
     }
 
+    if (
+      shipment &&
+      shipment.official_tracking_id &&
+      getTrackingMode(shipment.service) === 'trackingmore'
+    ) {
+      const syncResult = await registerAndSyncTrackingMore(shipment.id);
+      if (syncResult && syncResult.new_events > 0) {
+        const refreshed = await prisma.shipment.findUnique({
+          where: { id: shipment.id },
+          include: { history: { orderBy: [{ occurred_at: 'desc' }, { created_at: 'desc' }] } },
+        });
+        if (refreshed) {
+          shipment = refreshed;
+        }
+      }
+    }
+
     res.json({ success: true, data: shipment });
   } catch (error: any) {
     console.error(error);
@@ -792,6 +949,29 @@ router.put('/shipments/:id', async (req, res) => {
       (shipment as any).medium = medium;
     }
 
+    const trackingIdentifierChanged =
+      shipment.official_tracking_id !== current.official_tracking_id ||
+      shipment.service !== current.service ||
+      (getTrackingMoreCode(shipment.service) === 'dpd' &&
+        shipment.receiver_pincode !== current.receiver_pincode);
+
+    if (
+      trackingIdentifierChanged &&
+      shipment.official_tracking_id &&
+      getTrackingMode(shipment.service) === 'trackingmore'
+    ) {
+      const syncResult = await registerAndSyncTrackingMore(shipment.id);
+      if (syncResult) {
+        const refreshed = await prisma.shipment.findUnique({
+          where: { id: shipment.id },
+          include: { history: { orderBy: [{ occurred_at: 'desc' }, { created_at: 'desc' }] } },
+        });
+        if (refreshed) {
+          return res.json({ success: true, data: refreshed });
+        }
+      }
+    }
+
     res.json({ success: true, data: shipment });
   } catch (error: any) {
     if (error.code === 'P2025') return res.status(409).json({ success: false, message: 'Conflict: This record has been updated by another user. Please refresh.'  });
@@ -822,37 +1002,10 @@ router.patch('/shipments/:id/status', async (req, res) => {
       return res.status(409).json({ success: false, message: 'Conflict: This record has been updated. Please refresh.'  });
     }
 
-    const currentIndex = STATUS_WORKFLOW.indexOf(current.current_status);
-    const newIndex = STATUS_WORKFLOW.indexOf(status);
-
-    const updateData: Record<string, unknown> = {
-      current_status: status,
-      current_location: location,
-      version: { increment: 1 }
-    };
-    
     const occurredAt = occurred_at ? parseBusinessDateTime(occurred_at) : new Date();
 
-    const isCancelledOrReturned = isCancelledOrReturnedStatus(status);
-    if (isCancelledOrReturned) {
-      updateData.profit = 0;
-    } else {
-      const received = Number(current.received_amount) || 0;
-      const paid = Number(current.paid_amount) || 0;
-      const misc = Number((current as any).miscellaneous_charges) || 0;
-      updateData.profit = Math.round((received - paid - misc) * 100) / 100;
-    }
-
-    if (status === 'Delivered') {
-      updateData.delivered_at = occurredAt;
-    }
-
-    const [shipment, history] = await prisma.$transaction([
-      prisma.shipment.update({
-        where: { id: req.params.id, version },
-        data: updateData
-      }),
-      prisma.shipmentStatusHistory.create({
+    const { shipment, history } = await prisma.$transaction(async (tx) => {
+      const createdHistory = await tx.shipmentStatusHistory.create({
         data: {
           shipment_id: req.params.id,
           status,
@@ -861,8 +1014,37 @@ router.patch('/shipments/:id/status', async (req, res) => {
           note: note?.trim() || null,
           updated_by: (req as any).user?.id || null
         }
-      })
-    ]);
+      });
+
+      const latestHistory = await tx.shipmentStatusHistory.findFirst({
+        where: { shipment_id: req.params.id },
+        orderBy: [{ occurred_at: 'desc' }, { created_at: 'desc' }]
+      });
+
+      const newStatus = latestHistory?.status || 'Shipment Created';
+      const newLocation = latestHistory?.location ?? null;
+      const isDelivered = newStatus === 'Delivered';
+      const isCancelledOrReturned = isCancelledOrReturnedStatus(newStatus);
+      const received = Number(current.received_amount) || 0;
+      const paid = Number(current.paid_amount) || 0;
+      const misc = Number((current as any).miscellaneous_charges) || 0;
+      const computedProfit = isCancelledOrReturned
+        ? 0
+        : Math.round((received - paid - misc) * 100) / 100;
+
+      const updatedShipment = await tx.shipment.update({
+        where: { id: req.params.id, version },
+        data: {
+          current_status: newStatus,
+          current_location: newLocation,
+          delivered_at: isDelivered ? latestHistory?.occurred_at : null,
+          profit: computedProfit,
+          version: { increment: 1 }
+        }
+      });
+
+      return { shipment: updatedShipment, history: createdHistory };
+    });
 
     safeRevalidateShipments();
     res.json({ success: true, data: { shipment, history } });

@@ -61,11 +61,11 @@ async function getInitialTrackingData(id?: string) {
     if (!shipment) return null;
 
     const isDelhivery = isDelhiveryService(shipment.service, shipment.service_through, shipment.courier);
-    const cleanedHistory = sanitizeHistoryForCustomer(shipment.history, isDelhivery);
-    const cleanedCustomerUpdate = resolveCustomerEligibleUpdate(shipment.customer_update, cleanedHistory, isDelhivery);
-    let normalizedCurrentStatus = resolveCustomerCurrentStatus(shipment.current_status, cleanedHistory, cleanedCustomerUpdate, isDelhivery);
+    const cleanedHistoryWithPkg = sanitizeHistoryForCustomer(shipment.history, isDelhivery);
+    const cleanedCustomerUpdate = resolveCustomerEligibleUpdate(shipment.customer_update, cleanedHistoryWithPkg, isDelhivery);
+    let normalizedCurrentStatus = resolveCustomerCurrentStatus(shipment.current_status, cleanedHistoryWithPkg, cleanedCustomerUpdate, isDelhivery);
 
-    const resolvedStage = resolveMilestoneFromHistory(normalizedCurrentStatus, cleanedHistory, cleanedCustomerUpdate, isDelhivery);
+    const resolvedStage = resolveMilestoneFromHistory(normalizedCurrentStatus, cleanedHistoryWithPkg, cleanedCustomerUpdate, isDelhivery);
     if (resolvedStage === 0) {
       if (normalizedCurrentStatus === 'In Transit' || normalizedCurrentStatus === 'Vehicle Departed') {
         normalizedCurrentStatus = cleanedCustomerUpdate?.toLowerCase().includes('manifest')
@@ -74,11 +74,33 @@ async function getInitialTrackingData(id?: string) {
       }
     }
 
+    const isAir =
+      (shipment.medium || '').toLowerCase() === 'air' ||
+      (shipment.service_through || '').toLowerCase() === 'air' ||
+      (shipment.service || '').toLowerCase().includes('air') ||
+      (cleanedCustomerUpdate || '').toLowerCase().includes('through air') ||
+      (cleanedCustomerUpdate || '').toLowerCase().includes('by air');
+
+    const cleanedHistory = cleanedHistoryWithPkg.map((item) => {
+      const { package_id: _omitPackageId, ...rest } = item as typeof item & { package_id?: unknown };
+      return rest;
+    });
+
+    const {
+      service: _omitService,
+      service_through: _omitServiceThrough,
+      courier: _omitCourier,
+      medium: _omitMedium,
+      ...publicShipment
+    } = shipment;
+
     return JSON.parse(JSON.stringify({
-      ...shipment,
+      ...publicShipment,
       current_status: normalizedCurrentStatus,
       customer_update: cleanedCustomerUpdate,
       history: cleanedHistory,
+      isDelhivery,
+      isAir,
     }));
   } catch (err) {
     console.error("Server tracking fetch fallback:", err);
