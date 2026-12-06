@@ -1,5 +1,6 @@
 import { sanitizeCustomerHistoryNote, sanitizeHistoryForCustomer } from './identity';
 import { isExceptionStatus, isRoutineOperationalStatus, normalizeOperationalStatus } from './normalization';
+import { stripGluedTrackingMoreFragments } from './trackingmore-normalizer';
 
 export interface RawTrackingScan {
   status: string;
@@ -212,6 +213,54 @@ function isDepartureAction(action: string): boolean {
   return a.includes('depart') || a.includes('left origin');
 }
 
+function extractNonDelhiveryHeadlineAndNote(
+  fallbackStatus: string,
+  cleanNote: string,
+  isManual: boolean
+): { headline: string; displayNote: string } {
+  if (isManual) {
+    return { headline: fallbackStatus, displayNote: cleanNote };
+  }
+
+  const deglued = stripGluedTrackingMoreFragments(cleanNote);
+  if (!deglued) {
+    return { headline: fallbackStatus, displayNote: '' };
+  }
+
+  const lowerAll = deglued.toLowerCase();
+  if (lowerAll === 'status updated' || lowerAll === fallbackStatus.toLowerCase()) {
+    return { headline: fallbackStatus, displayNote: '' };
+  }
+
+  const commaIdx = deglued.indexOf(',');
+  if (commaIdx > 0) {
+    const candidateTitle = deglued.slice(0, commaIdx).trim();
+    const wordCount = candidateTitle.split(/\s+/).filter(Boolean).length;
+    if (
+      candidateTitle.length >= 3 &&
+      candidateTitle.length <= 48 &&
+      wordCount >= 1 &&
+      wordCount <= 6 &&
+      !/[.!?]$/.test(candidateTitle)
+    ) {
+      const headline = toTitleCase(candidateTitle.replace(/_/g, ' '));
+      const remainder = stripGluedTrackingMoreFragments(deglued.slice(commaIdx + 1));
+      const lowerRem = remainder.toLowerCase();
+      const displayNote =
+        !remainder ||
+        lowerRem === 'status updated' ||
+        lowerRem === headline.toLowerCase() ||
+        lowerRem === candidateTitle.toLowerCase()
+          ? ''
+          : remainder;
+
+      return { headline, displayNote };
+    }
+  }
+
+  return { headline: fallbackStatus, displayNote: deglued };
+}
+
 /**
  * Universal Delhivery B2B Tracking Aggregation Engine.
  *
@@ -284,27 +333,31 @@ export function aggregateTrackingHistory(
     let normStatus: string;
     let canonicalAction: string;
     let headline: string;
+    let finalNote: string;
 
     if (isDelhivery) {
       // 100% untouched Delhivery B2B and B2C operational action resolution
       normStatus = normalizeOperationalStatus(evt.status, isManual ? undefined : cleanNote);
       canonicalAction = getCanonicalAction(normStatus, isManual ? '' : cleanNote);
       headline = toTitleCase(canonicalAction);
+      finalNote = cleanNote || normStatus;
     } else {
       // Services other than Delhivery B2B and B2C:
-      // Status MUST be displayed as the heading in the track result
+      // Keep canonical normStatus for milestone bucketing while surfacing clean scan titles & notes
       const rawStatusTrimmed = (evt.status || '').trim();
       normStatus = rawStatusTrimmed
         ? toTitleCase(rawStatusTrimmed.replace(/_/g, ' '))
         : normalizeOperationalStatus(evt.status, isManual ? undefined : cleanNote);
-      canonicalAction = normStatus;
-      headline = normStatus;
+      const extracted = extractNonDelhiveryHeadlineAndNote(normStatus, cleanNote, isManual);
+      headline = extracted.headline;
+      canonicalAction = headline;
+      finalNote = extracted.displayNote;
     }
 
     validScans.push({
       status: normStatus,
       location: (evt.location || '').trim(),
-      note: cleanNote || normStatus,
+      note: finalNote,
       cleanRemark: cleanNote.toLowerCase(),
       canonicalAction,
       headline,
@@ -341,10 +394,14 @@ export function aggregateTrackingHistory(
   for (const scan of validScans) {
     const facilityNorm = scan.location.toLowerCase();
     const actionNorm = scan.canonicalAction.toLowerCase();
+    const statusNorm = scan.status.toLowerCase();
     const isDeparture = isDepartureAction(scan.canonicalAction);
     const isOutForDeliveryOrDelivered = isDelhivery
       ? (actionNorm.includes('out for delivery') || actionNorm.includes('delivered') || actionNorm.includes('dispatched'))
-      : (actionNorm.includes('out for delivery') || actionNorm.includes('delivered'));
+      : (actionNorm.includes('out for delivery') ||
+          actionNorm.includes('delivered') ||
+          statusNorm.includes('out for delivery') ||
+          statusNorm.includes('delivered'));
 
     // Boundary Check 1: Movement to a different physical facility
     if (currentActiveFacility !== null && facilityNorm !== '' && facilityNorm !== currentActiveFacility) {

@@ -511,15 +511,37 @@ export function getNonDelhiveryMilestoneStage(
     return 2;
   }
 
+  // Pre-pickup / pickup request / booked states must remain Stage 0 (Shipment Created)
+  const hasCompletedPickupInNote =
+    /\bpicked[\s_-]*up\b/i.test(n) ||
+    /\bpick[\s_-]*up\s+done\b/i.test(n);
+  const isPrePickupStatus =
+    s === 'pickup requested' ||
+    s === 'pick up requested' ||
+    s === 'pickup_requested' ||
+    s === 'pickup scheduled' ||
+    s === 'not picked' ||
+    s === 'not_picked' ||
+    s === 'awaiting pickup' ||
+    s === 'ready for pickup' ||
+    s === 'booked' ||
+    (s.includes('pickup request') && !s.includes('picked up')) ||
+    (s.includes('pickup scheduled') && !s.includes('picked up'));
+  if (isPrePickupStatus) {
+    return 0;
+  }
+
   // Stage 1: Picked Up, Shipment Bagged
   if (
     s === 'picked up' ||
     s === 'picked_up' ||
     s === 'shipped' ||
     s === 'shipment bagged' ||
-    s.includes('pick') ||
+    s.includes('picked up') ||
+    s.includes('pick up done') ||
     s.includes('shipped') ||
-    s.includes('bag')
+    s.includes('bag') ||
+    (s === 'shipment created' && hasCompletedPickupInNote)
   ) {
     return 1;
   }

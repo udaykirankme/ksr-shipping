@@ -1,6 +1,6 @@
 import { parseCalendarDate } from '@/lib/datetime';
 import { KSRTrackingStatus } from './types';
-import { TrackingMoreV5Event, TrackingMoreV5Package } from '@/server/services/trackingmore';
+import type { TrackingMoreV5Event, TrackingMoreV5Package } from '@/server/services/trackingmore';
 
 const INDIAN_DOMESTIC_CARRIER_CODES = new Set([
   'dtdc',
@@ -30,19 +30,35 @@ function isIndianDomesticCarrier(courierCode?: string | null): boolean {
 }
 
 function classifyRoutineCheckpointText(combined: string): KSRTrackingStatus | string | null {
+  const hasCompletedPickup =
+    /\bpicked[\s_-]*up\b/i.test(combined) ||
+    /\bpick[\s_-]*up\s+done\b/i.test(combined) ||
+    /\bcollected\b/i.test(combined);
+
   if (
-    combined.includes('not picked') ||
-    combined.includes('awaiting pickup') ||
-    combined.includes('ready for pickup') ||
-    combined.includes('pickup scheduled')
+    !hasCompletedPickup &&
+    (combined.includes('not picked') ||
+      combined.includes('not_picked') ||
+      combined.includes('awaiting pickup') ||
+      combined.includes('ready for pickup'))
   ) {
     return 'Shipment Created';
   }
   if (
-    combined.includes('picked up') ||
+    !hasCompletedPickup &&
+    (combined.includes('pickup requested') ||
+      combined.includes('pick up requested') ||
+      combined.includes('pick up request') ||
+      combined.includes('pickup_requested') ||
+      combined.includes('pickup scheduled') ||
+      combined.includes('pick up is scheduled'))
+  ) {
+    return 'Pickup Requested';
+  }
+  if (
+    hasCompletedPickup ||
     combined.includes('pick up') ||
-    combined.includes('pickup') ||
-    combined.includes('collected')
+    combined.includes('pickup')
   ) {
     return 'Picked Up';
   }
@@ -102,6 +118,23 @@ export interface NormalizedTrackingMorePayload {
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Strips TrackingMore's glued secondary scan fragments such as:
+ * "On The WayDec 05, 2026 8:50PM" or "Pickup requestedDec 05, 2026 4:13PM"
+ * where a secondary title is jammed directly onto a Mon DD, YYYY H:MMAM/PM timestamp.
+ */
+export function stripGluedTrackingMoreFragments(text: string): string {
+  if (!text) return '';
+  return text
+    .replace(
+      /(^|,\s*)[A-Za-z][A-Za-z0-9\s/-]{1,40}?[A-Za-z](?=(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2},\s*\d{4}\s+\d{1,2}:\d{2}(?:\s*(?:AM|PM))?)(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2},\s*\d{4}\s+\d{1,2}:\d{2}(?:\s*(?:AM|PM))?\s*/gi,
+      '$1'
+    )
+    .replace(/\s{2,}/g, ' ')
+    .replace(/,\s*$/, '')
+    .trim();
 }
 
 /**
@@ -193,7 +226,7 @@ export function mapTrackingMoreStatus(
       return 'At Hub';
 
     case 'pickup':
-      return 'Picked Up';
+      return classifyRoutineCheckpointText(combined) || 'Picked Up';
 
     case 'info_received':
       return classifyRoutineCheckpointText(combined) || 'Shipment Created';
@@ -354,7 +387,9 @@ export function normalizeTrackingMorePayload(
       (cp as any).event_description ||
       (cp as any).details ||
       '';
-    const cleanDetail = sanitizeTrackingMoreText(rawDetail, trackingNumber);
+    const cleanDetail = stripGluedTrackingMoreFragments(
+      sanitizeTrackingMoreText(rawDetail, trackingNumber)
+    );
     const cleanLocation = buildV5EventLocation(cp, trackingNumber);
 
     const hasOwnSignal = Boolean(
@@ -391,9 +426,10 @@ export function normalizeTrackingMorePayload(
   const latestCheckpoint =
     dedupedCheckpoints.length > 0 ? dedupedCheckpoints[dedupedCheckpoints.length - 1] : null;
 
-  const overallStatus = mainStatus
+  const rawOverallStatus = mainStatus
     ? mapTrackingMoreStatus(mainStatus, mainSubStatus, latestCheckpoint?.note, latestMilestone)
     : latestCheckpoint?.status || 'Shipment Created';
+  const overallStatus = rawOverallStatus === 'Pickup Requested' ? 'Shipment Created' : rawOverallStatus;
 
   const deliveryDate = parseEventTimestamp(item.delivery_date, effectiveCourierCode);
   const currentLocation = latestCheckpoint?.location || '';
