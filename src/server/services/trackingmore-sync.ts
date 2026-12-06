@@ -9,6 +9,7 @@ import {
   createTracking,
   getTracking,
   retrackPackages,
+  TrackingMoreCreateResult,
   TrackingMoreV5Package,
 } from './trackingmore';
 import {
@@ -51,6 +52,70 @@ function buildCreateOptions(courierCode: string, receiverPincode?: string | null
     return { destinationPostalCode: postal };
   }
   return undefined;
+}
+
+const IMPORT_COOLDOWN_MS = 60_000;
+const REIMPORT_MIN_AGE_MS = 2 * 60 * 1000;
+
+const inFlightImports = new Map<string, Promise<TrackingMoreCreateResult>>();
+const recentImportTimestamps = new Map<string, number>();
+
+function buildImportKey(courierCode: string, trackingNumber: string): string {
+  return `${courierCode.trim().toLowerCase()}:${trackingNumber.trim().toLowerCase()}`;
+}
+
+function pruneExpiredImportCooldowns(nowMs: number): void {
+  if (recentImportTimestamps.size <= 500) return;
+  for (const [k, ts] of recentImportTimestamps) {
+    if (nowMs - ts >= IMPORT_COOLDOWN_MS) {
+      recentImportTimestamps.delete(k);
+    }
+  }
+}
+
+async function createTrackingWithCooldown(
+  trackingNumber: string,
+  courierCode: string,
+  receiverPincode?: string | null
+): Promise<TrackingMoreCreateResult> {
+  const key = buildImportKey(courierCode, trackingNumber);
+
+  const existingInFlight = inFlightImports.get(key);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const nowMs = Date.now();
+  const lastImportedAt = recentImportTimestamps.get(key);
+  if (lastImportedAt !== undefined && nowMs - lastImportedAt < IMPORT_COOLDOWN_MS) {
+    return {
+      ok: true,
+      skipped: true,
+      duplicate: true,
+      tracking: null,
+    };
+  }
+
+  const importPromise = (async (): Promise<TrackingMoreCreateResult> => {
+    try {
+      const result = await createTracking(
+        trackingNumber,
+        courierCode,
+        buildCreateOptions(courierCode, receiverPincode)
+      );
+      if (result.ok || result.duplicate) {
+        const finishedAt = Date.now();
+        recentImportTimestamps.set(key, finishedAt);
+        pruneExpiredImportCooldowns(finishedAt);
+      }
+      return result;
+    } finally {
+      inFlightImports.delete(key);
+    }
+  })();
+
+  inFlightImports.set(key, importPromise);
+  return importPromise;
 }
 
 /**
@@ -260,6 +325,7 @@ export async function syncShipmentWithTrackingMore(
       receiver_pincode: true,
       current_status: true,
       estimated_delivery: true,
+      created_at: true,
       updated_at: true,
       history: {
         orderBy: [{ occurred_at: 'desc' }, { created_at: 'desc' }],
@@ -319,11 +385,12 @@ export async function syncShipmentWithTrackingMore(
 
   let trackingItem: TrackingMoreV5Package | null = await getTracking(officialTrackingId, courierCode);
 
-  if (!trackingItem && options?.createIfMissing) {
-    const createRes = await createTracking(
+  const shipmentAgeMs = now.getTime() - shipment.created_at.getTime();
+  if (!trackingItem && options?.createIfMissing && shipmentAgeMs > REIMPORT_MIN_AGE_MS) {
+    const createRes = await createTrackingWithCooldown(
       officialTrackingId,
       courierCode,
-      buildCreateOptions(courierCode, shipment.receiver_pincode)
+      shipment.receiver_pincode
     );
     trackingItem = createRes.tracking;
   }
@@ -359,8 +426,9 @@ export async function syncShipmentWithTrackingMore(
 }
 
 /**
- * Registers a shipment with TrackingMore V5 (POST /v5/packages/import) and syncs any
- * immediately available checkpoints via search. Gracefully handles async pending/querying states.
+ * Registers a shipment once with TrackingMore V5 (POST /v5/packages/import) and applies any
+ * package metadata returned directly. Does NOT fall back to re-importing if search returns
+ * 1220404 right after creation — TrackingMore will deliver scans via webhook once indexed.
  */
 export async function registerAndSyncTrackingMore(shipmentId: string): Promise<TrackingMoreSyncResult | null> {
   try {
@@ -396,15 +464,13 @@ export async function registerAndSyncTrackingMore(shipmentId: string): Promise<T
       return null;
     }
 
-    const createRes = await createTracking(
+    const createRes = await createTrackingWithCooldown(
       officialTrackingId,
       courierCode,
-      buildCreateOptions(courierCode, shipment.receiver_pincode)
+      shipment.receiver_pincode
     );
 
-    const trackingItem =
-      createRes.tracking ||
-      (createRes.ok ? await getTracking(officialTrackingId, courierCode) : null);
+    const trackingItem = createRes.tracking;
 
     if (!trackingItem) {
       const now = new Date();
@@ -414,6 +480,7 @@ export async function registerAndSyncTrackingMore(shipmentId: string): Promise<T
       });
       return {
         success: createRes.ok,
+        skipped: createRes.skipped,
         shipment_id: shipment.tracking_id,
         new_events: 0,
         current_status: shipment.current_status,

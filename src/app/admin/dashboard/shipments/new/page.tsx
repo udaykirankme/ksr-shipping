@@ -54,6 +54,7 @@ export default function NewShipmentPage() {
   const [autoDetectedForTracking, setAutoDetectedForTracking] = useState<string | null>(null);
   const manualOverrideTrackingRef = useRef<string | null>(null);
   const detectSeqRef = useRef(0);
+  const submittingRef = useRef(false);
 
   const [formData, setFormData] = useState(() => ({
     official_tracking_id: '',
@@ -259,6 +260,7 @@ export default function NewShipmentPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current || loading) return;
     setError('');
     
     if (entryType === 'packing') {
@@ -272,6 +274,7 @@ export default function NewShipmentPage() {
         return;
       }
 
+      submittingRef.current = true;
       setLoading(true);
 
       try {
@@ -290,6 +293,7 @@ export default function NewShipmentPage() {
       } catch (err: unknown) {
         setError(err instanceof Error ? err.message : 'Failed to record packing');
       } finally {
+        submittingRef.current = false;
         setLoading(false);
       }
       return;
@@ -325,6 +329,7 @@ export default function NewShipmentPage() {
       return;
     }
     
+    submittingRef.current = true;
     setLoading(true);
 
     try {
@@ -343,6 +348,7 @@ export default function NewShipmentPage() {
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to create shipment');
     } finally {
+      submittingRef.current = false;
       setLoading(false);
     }
   };

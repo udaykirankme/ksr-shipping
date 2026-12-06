@@ -8,7 +8,7 @@ import { syncShipmentWithTrackingMore } from '@/server/services/trackingmore-syn
 
 const TRACKINGMORE_RECONCILE_MIN_AGE_MS = 60 * 60 * 1000; // 1 hour backup reconcile interval
 const TRACKINGMORE_THROTTLE_MS = 150;
-const TRACKINGMORE_BATCH_LIMIT = 25;
+const TRACKINGMORE_BATCH_LIMIT = 40;
 
 // Next.js config for Vercel Cron
 // Optionally you can set maxDuration if this is a long-running job.

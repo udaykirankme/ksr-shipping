@@ -202,11 +202,88 @@ const getDynamicMessage = (
   }
 };
 
+const getTimezoneShortLabel = (d: Date = new Date()): string => {
+  try {
+    const parts = new Intl.DateTimeFormat(undefined, {
+      timeZoneName: "short",
+    }).formatToParts(d);
+    return parts.find((p) => p.type === "timeZoneName")?.value || "";
+  } catch {
+    return "";
+  }
+};
+
+const getLocalTimezoneDisplay = (): string => {
+  try {
+    const shortTz = getTimezoneShortLabel(new Date());
+    const ianaTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (shortTz && ianaTz && shortTz !== ianaTz) {
+      return `${shortTz}, ${ianaTz}`;
+    }
+    return shortTz || ianaTz || "local time";
+  } catch {
+    return "local time";
+  }
+};
+
+interface FormattedTimestamp {
+  date: string;
+  full: string;
+  time: string;
+  tz: string;
+}
+
+const formatLocalDateTime = (
+  d: Date,
+  options?: { twoDigitDay?: boolean }
+): FormattedTimestamp => {
+  const dateStr = d.toLocaleDateString("en-GB", {
+    day: options?.twoDigitDay ? "2-digit" : "numeric",
+    month: "short",
+  });
+  const yearStr = d.toLocaleDateString("en-GB", {
+    year: "numeric",
+  });
+  const timeStr = d
+    .toLocaleTimeString("en-US", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: true,
+    })
+    .toLowerCase();
+  const tz = getTimezoneShortLabel(d);
+  const fullDate = `${dateStr} ${yearStr}`;
+
+  return {
+    date: fullDate,
+    full: `${fullDate}, ${timeStr}${tz ? ` ${tz}` : ""}`,
+    time: timeStr,
+    tz,
+  };
+};
+
+const formatEstimatedDeliveryDate = (raw?: string | null): string => {
+  if (!raw) return "Processing";
+  const trimmed = raw.trim();
+  if (!trimmed) return "Processing";
+
+  const parsed = new Date(trimmed);
+  if (isNaN(parsed.getTime()) || parsed.getFullYear() <= 1970) {
+    return "Processing";
+  }
+
+  return parsed.toLocaleDateString("en-GB", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
+};
+
 const getStageTimestamp = (
   stageIndex: number,
   history: TrackingHistoryEvent[],
   isDelhivery: boolean = false
-): { date: string; full: string; time: string } | null => {
+): FormattedTimestamp | null => {
   if (!history || history.length === 0) return null;
 
   let matched: TrackingHistoryEvent | undefined;
@@ -276,58 +353,10 @@ const getStageTimestamp = (
   const d = new Date(matched.occurred_at);
   if (isNaN(d.getTime()) || d.getFullYear() <= 1970) return null;
 
-  const dateStr = d.toLocaleDateString("en-GB", {
-    day: "numeric",
-    month: "short",
-    timeZone: "Asia/Kolkata",
-  });
-  const yearStr = d.toLocaleDateString("en-GB", {
-    year: "numeric",
-    timeZone: "Asia/Kolkata",
-  });
-  const timeStr = d
-    .toLocaleTimeString("en-US", {
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: true,
-      timeZone: "Asia/Kolkata",
-    })
-    .toLowerCase();
-
-  return {
-    date: `${dateStr} ${yearStr}`,
-    full: `${dateStr} ${yearStr}, ${timeStr}`,
-    time: timeStr,
-  };
+  return formatLocalDateTime(d);
 };
 
-const formatGroupTimestamp = (
-  d: Date
-): { date: string; full: string; time: string } => {
-  const dateStr = d.toLocaleDateString("en-GB", {
-    day: "numeric",
-    month: "short",
-    timeZone: "Asia/Kolkata",
-  });
-  const yearStr = d.toLocaleDateString("en-GB", {
-    year: "numeric",
-    timeZone: "Asia/Kolkata",
-  });
-  const timeStr = d
-    .toLocaleTimeString("en-US", {
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: true,
-      timeZone: "Asia/Kolkata",
-    })
-    .toLowerCase();
-
-  return {
-    date: `${dateStr} ${yearStr}`,
-    full: `${dateStr} ${yearStr}, ${timeStr}`,
-    time: timeStr,
-  };
-};
+const formatGroupTimestamp = (d: Date): FormattedTimestamp => formatLocalDateTime(d);
 
 const STAGES = [
   { label: "Shipment Created", key: "created" },
@@ -426,7 +455,12 @@ export default function TrackResult({
   const trackingId = rawTrackingId ? rawTrackingId.trim() : null;
 
   const [data, setData] = useState<TrackingData | null>(initialData);
+  const [localTimezoneLabel, setLocalTimezoneLabel] = useState<string>("local time");
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    setLocalTimezoneLabel(getLocalTimezoneDisplay());
+  }, []);
   const [error, setError] = useState<string>(() => {
     if (searchedId && !initialData) {
       return "Shipment Not Found";
@@ -905,16 +939,8 @@ export default function TrackResult({
                   <span className="hidden xs:inline">Estimated Delivery</span>
                   <span className="xs:hidden">Est. Delivery</span>
                 </p>
-                <p className="font-bold text-sm sm:text-lg text-gray-900 leading-tight mt-0.5">
-                  {data.estimated_delivery &&
-                  new Date(data.estimated_delivery).getFullYear() > 1970
-                    ? new Date(data.estimated_delivery).toLocaleDateString("en-GB", {
-                        day: "numeric",
-                        month: "short",
-                        year: "numeric",
-                        timeZone: "UTC",
-                      })
-                    : "Processing"}
+                <p className="font-bold text-sm sm:text-lg text-gray-900 leading-tight mt-0.5" suppressHydrationWarning>
+                  {formatEstimatedDeliveryDate(data.estimated_delivery)}
                 </p>
               </div>
             </div>
@@ -1020,7 +1046,10 @@ export default function TrackResult({
               <div className="bg-orange-50/80 border border-orange-100 rounded-lg px-2.5 py-1 flex items-center gap-1.5 text-[10px] sm:text-[11px] text-gray-600 shadow-2xs">
                 <Clock className="w-3 h-3 text-orange-500 shrink-0" />
                 <span>
-                  All timings in <span className="font-semibold text-gray-800">IST (Indian Standard Time)</span>
+                  All timings shown in your local timezone{" "}
+                  <span className="font-semibold text-gray-800" suppressHydrationWarning>
+                    ({localTimezoneLabel})
+                  </span>
                 </span>
               </div>
             </div>
@@ -1241,7 +1270,7 @@ export default function TrackResult({
                         <div className="flex items-center gap-2 sm:gap-3 ml-auto">
                           {stageTimestamp && (
                             <div className="text-right hidden xs:block">
-                              <span className="text-[11px] sm:text-xs font-semibold text-gray-500">
+                              <span className="text-[11px] sm:text-xs font-semibold text-gray-500" suppressHydrationWarning>
                                 {stageTimestamp.full || stageTimestamp.date}
                               </span>
                             </div>
@@ -1333,12 +1362,14 @@ export default function TrackResult({
 
                             {latestSummaryTimestamp && (
                               <div className="text-right shrink-0 flex flex-col items-end">
-                                <span className="text-xs sm:text-sm font-bold text-gray-800">
+                                <span className="text-xs sm:text-sm font-bold text-gray-800" suppressHydrationWarning>
                                   {latestSummaryTimestamp.date}
                                 </span>
-                                <span className="text-[10px] sm:text-xs text-gray-500 font-medium">
-                                  {latestSummaryTimestamp.time}{" "}
-                                  <span className="font-bold text-gray-400">IST</span>
+                                <span className="text-[10px] sm:text-xs text-gray-500 font-medium" suppressHydrationWarning>
+                                  {latestSummaryTimestamp.time}
+                                  {latestSummaryTimestamp.tz ? (
+                                    <>{" "}<span className="font-bold text-gray-400">{latestSummaryTimestamp.tz}</span></>
+                                  ) : null}
                                 </span>
                               </div>
                             )}
@@ -1459,33 +1490,27 @@ export default function TrackResult({
                                                 {group.headline || group.status}
                                               </p>
 
-                                              <div className="text-right shrink-0 ml-auto flex items-baseline gap-1 text-[10px] sm:text-[11px] text-gray-500 font-semibold">
-                                                <span>
-                                                  {group.last_occurred_at.toLocaleDateString(
-                                                    "en-GB",
-                                                    {
-                                                      day: "2-digit",
-                                                      month: "short",
-                                                      year: "numeric",
-                                                      timeZone: "Asia/Kolkata",
-                                                    }
-                                                  )}
-                                                </span>
-                                                <span className="text-gray-400">•</span>
-                                                <span>
-                                                  {group.last_occurred_at
-                                                    .toLocaleTimeString("en-US", {
-                                                      hour: "2-digit",
-                                                      minute: "2-digit",
-                                                      hour12: true,
-                                                      timeZone: "Asia/Kolkata",
-                                                    })
-                                                    .toLowerCase()}
-                                                </span>
-                                                <span className="text-[8.5px] text-gray-400 font-bold uppercase">
-                                                  IST
-                                                </span>
-                                              </div>
+                                              {(() => {
+                                                const eventTs = formatLocalDateTime(
+                                                  group.last_occurred_at,
+                                                  { twoDigitDay: true }
+                                                );
+                                                return (
+                                                  <div
+                                                    className="text-right shrink-0 ml-auto flex items-baseline gap-1 text-[10px] sm:text-[11px] text-gray-500 font-semibold"
+                                                    suppressHydrationWarning
+                                                  >
+                                                    <span>{eventTs.date}</span>
+                                                    <span className="text-gray-400">•</span>
+                                                    <span>{eventTs.time}</span>
+                                                    {eventTs.tz ? (
+                                                      <span className="text-[8.5px] text-gray-400 font-bold uppercase">
+                                                        {eventTs.tz}
+                                                      </span>
+                                                    ) : null}
+                                                  </div>
+                                                );
+                                              })()}
                                             </div>
 
                                             {/* Location Tag */}

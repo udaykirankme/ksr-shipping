@@ -329,7 +329,10 @@ const handleStatusFilterChange = (val: string) => {
     setLoading(true);
     setError(null);
     try {
-      const data = await shipmentService.getShipments(buildFetchParams(1));
+      const [data] = await Promise.all([
+        shipmentService.getShipments(buildFetchParams(1)),
+        loadTrackingAlerts(false),
+      ]);
       const resData = data as any;
       setShipments(resData.shipments || []);
       setTotal(resData.total || 0);

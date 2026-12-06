@@ -192,6 +192,7 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
     DEFAULT_TRACKING_ALERT_THRESHOLDS
   );
   const [snoozedKeys, setSnoozedKeys] = useState<Set<string>>(() => new Set());
+  const [alertsReady, setAlertsReady] = useState(false);
   const [alertModalOpen, setAlertModalOpen] = useState(false);
   const hasAutoOpenedAlertRef = useRef(false);
 
@@ -245,6 +246,8 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
       if (settings && typeof settings === 'object') {
         setAlertThresholds(parseTrackingAlertThresholds(settings as Record<string, string>));
       }
+    }).finally(() => {
+      setAlertsReady(true);
     });
   }, []);
 
@@ -268,17 +271,17 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
   }, [searchParams, isDelivered]);
 
   const shipmentAlert = useMemo(
-    () => evaluateTrackingAlert(shipment, alertThresholds),
-    [shipment, alertThresholds]
+    () => (alertsReady ? evaluateTrackingAlert(shipment, alertThresholds) : null),
+    [alertsReady, shipment, alertThresholds]
   );
 
   useEffect(() => {
-    if (hasAutoOpenedAlertRef.current) return;
+    if (!alertsReady || hasAutoOpenedAlertRef.current) return;
     if (shipmentAlert && !snoozedKeys.has(shipmentAlert.snoozeKey)) {
       hasAutoOpenedAlertRef.current = true;
       setAlertModalOpen(true);
     }
-  }, [shipmentAlert, snoozedKeys]);
+  }, [alertsReady, shipmentAlert, snoozedKeys]);
 
   useEffect(() => {
     if (!isEditing || isDelivered || !hasEditedTrackingIdRef.current) return;
