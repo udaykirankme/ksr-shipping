@@ -1,4 +1,5 @@
 import { toTitleCase } from './aggregation';
+import { resolveMisclassifiedOutForDeliveryStatus } from './trackingmore-normalizer';
 import { KSRTrackingStatus } from './types';
 
 export const EXCEPTION_PATTERNS = [
@@ -465,8 +466,12 @@ export function getNonDelhiveryMilestoneStage(
   if (isExceptionStatus(status, note)) return 0;
   if (isReturnStatus(status, note)) return 2;
 
-  const s = (status || '').trim().toLowerCase();
+  const rawS = (status || '').trim().toLowerCase();
   const n = (note || '').trim().toLowerCase();
+  const s = note
+    ? resolveMisclassifiedOutForDeliveryStatus(status || '', note).trim().toLowerCase()
+    : rawS;
+  const wasDowngradedFromOfd = Boolean(note) && s !== rawS;
 
   // Stage 4: Delivered
   if (
@@ -487,8 +492,7 @@ export function getNonDelhiveryMilestoneStage(
   if (
     s === 'out for delivery' ||
     s === 'ofd' ||
-    n.includes('out for delivery') ||
-    n.includes('ofd')
+    (!wasDowngradedFromOfd && (n.includes('out for delivery') || n.includes('ofd')))
   ) {
     return 3;
   }
@@ -715,16 +719,24 @@ export function resolveMilestoneFromHistory(
   currentStatus: string | null | undefined,
   history?: Array<{ status: string; note?: string | null; location?: string | null; occurred_at?: Date | string; is_manual?: boolean; updated_by?: string | null }> | null,
   customerUpdate?: string | null | undefined,
-  isDelhivery: boolean = false
+  isDelhivery: boolean = false,
+  isInternational: boolean = false
 ): number {
   if (!isDelhivery) {
     let maxStage = 0;
+    let hasMisclassifiedOfd = false;
 
     if (history && history.length > 0) {
       for (const evt of history) {
         const isManual = Boolean(evt.is_manual || evt.updated_by);
         const noteForCheck = isManual ? undefined : evt.note;
-        if (isExceptionStatus(evt.status, noteForCheck)) continue;
+        if (!isInternational && isExceptionStatus(evt.status, noteForCheck)) continue;
+        if (!isManual && noteForCheck) {
+          const corrected = resolveMisclassifiedOutForDeliveryStatus(evt.status || '', noteForCheck);
+          if (corrected.toLowerCase() !== (evt.status || '').trim().toLowerCase()) {
+            hasMisclassifiedOfd = true;
+          }
+        }
         const stage = getNonDelhiveryMilestoneStage(evt.status, noteForCheck);
         if (stage > maxStage) {
           maxStage = stage;
@@ -732,10 +744,17 @@ export function resolveMilestoneFromHistory(
       }
     }
 
-    if (currentStatus && !isExceptionStatus(currentStatus)) {
-      const currentStage = getNonDelhiveryMilestoneStage(currentStatus);
-      if (currentStage > maxStage) {
-        maxStage = currentStage;
+    if (currentStatus && (isInternational || !isExceptionStatus(currentStatus))) {
+      const currentLower = currentStatus.trim().toLowerCase();
+      const skipStaleMisclassifiedOfd =
+        hasMisclassifiedOfd &&
+        maxStage < 3 &&
+        (currentLower === 'out for delivery' || currentLower === 'ofd');
+      if (!skipStaleMisclassifiedOfd) {
+        const currentStage = getNonDelhiveryMilestoneStage(currentStatus);
+        if (currentStage > maxStage) {
+          maxStage = currentStage;
+        }
       }
     }
 
@@ -768,8 +787,8 @@ export function resolveMilestoneFromHistory(
   for (const evt of chronological) {
     const isManual = Boolean(evt.is_manual || evt.updated_by);
     const noteForCheck = isManual ? undefined : evt.note;
-    if (isExceptionStatus(evt.status, noteForCheck)) {
-      continue; // Exception events must never advance progressive milestones
+    if (!isInternational && isExceptionStatus(evt.status, noteForCheck)) {
+      continue; // Exception events must never advance progressive milestones on domestic shipments
     }
     if (isReturnStatus(evt.status, noteForCheck)) {
       isReturnedShipment = true;
@@ -923,8 +942,8 @@ export function resolveMilestoneFromHistory(
     return 0;
   }
 
-  // If current status or customer update is an exception, do not let it alter maxStage
-  if (isExceptionStatus(currentStatus, customerUpdate)) {
+  // If current status or customer update is an exception on domestic shipments, do not let it alter maxStage
+  if (!isInternational && isExceptionStatus(currentStatus, customerUpdate)) {
     return maxStage;
   }
 
@@ -960,7 +979,8 @@ export function resolveCustomerCurrentStatus(
   rawStatus: string | null | undefined,
   history?: Array<{ status: string; note?: string | null; location?: string | null; occurred_at?: Date | string; is_manual?: boolean; updated_by?: string | null }> | null,
   customerUpdate?: string | null | undefined,
-  isDelhivery: boolean = false
+  isDelhivery: boolean = false,
+  isInternational: boolean = false
 ): string {
   // Check if latest history event represents Return
   if (history && history.length > 0) {
@@ -982,9 +1002,20 @@ export function resolveCustomerCurrentStatus(
 
   const cleanRaw = (rawStatus || '').trim();
   const isRawException = isExceptionStatus(cleanRaw);
+  const isRawOfd = cleanRaw.toLowerCase() === 'out for delivery' || cleanRaw.toLowerCase() === 'ofd';
+  const isStaleMisclassifiedOfd =
+    !isDelhivery &&
+    isRawOfd &&
+    Boolean(history && history.length > 0) &&
+    resolveMilestoneFromHistory(cleanRaw, history, customerUpdate, false, isInternational) < 3;
+
+  // For International shipments, preserve carrier/admin exception & cancellation statuses directly
+  if (isInternational && cleanRaw && !isStaleMisclassifiedOfd) {
+    return toTitleCase(cleanRaw.replace(/_/g, ' '));
+  }
 
   // 1. If raw status is NOT an exception and is on the confirmed routine whitelist, normalize it
-  if (!isRawException && cleanRaw && isRoutineOperationalStatus(cleanRaw)) {
+  if (!isStaleMisclassifiedOfd && !isRawException && cleanRaw && isRoutineOperationalStatus(cleanRaw)) {
     if (!isDelhivery) {
       return toTitleCase(cleanRaw.replace(/_/g, ' '));
     }
@@ -995,7 +1026,7 @@ export function resolveCustomerCurrentStatus(
   }
 
   // 2. If raw status is an exception OR unknown, derive the true operational status from the highest achieved routine milestone
-  const stage = resolveMilestoneFromHistory(null, history, null, isDelhivery);
+  const stage = resolveMilestoneFromHistory(null, history, null, isDelhivery, isInternational);
   switch (stage) {
     case 4: return 'Delivered';
     case 3: return 'Out For Delivery';
@@ -1016,7 +1047,8 @@ export function resolveCustomerCurrentStatus(
 export function resolveCustomerEligibleUpdate(
   customerUpdate: string | null | undefined,
   cleanedHistory?: Array<{ status: string; note?: string | null; is_manual?: boolean; updated_by?: string | null }> | null,
-  isDelhivery: boolean = true
+  isDelhivery: boolean = true,
+  isInternational: boolean = false
 ): string | null {
   // For all services (including Delhivery B2B and B2C):
   // Shipment update MUST be exactly what was entered in the admin.
@@ -1031,9 +1063,9 @@ export function resolveCustomerEligibleUpdate(
     return null;
   }
 
-  // For Delhivery shipments, still guard against legacy auto-populated courier exception strings,
-  // while allowing intentional admin-entered customer updates on non-Delhivery shipments.
-  if (isDelhivery && isExceptionStatus(clean)) {
+  // For domestic Delhivery shipments, still guard against legacy auto-populated courier exception strings,
+  // while allowing intentional admin-entered customer updates on non-Delhivery or international shipments.
+  if (!isInternational && isDelhivery && isExceptionStatus(clean)) {
     return null;
   }
 

@@ -35,7 +35,10 @@ export default async function DashboardPage() {
   };
 
   const formatWeight = (val: number) => {
-    const formatted = new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 }).format(val);
+    const formatted = new Intl.NumberFormat('en-IN', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(val);
     return `${formatted} kg`;
   };
 

@@ -36,6 +36,7 @@ async function getInitialTrackingData(id?: string) {
         receiver_city: true,
         booked_date: true,
         medium: true,
+        shipment_type: true,
         num_packages: true,
         service: true,
         service_through: true,
@@ -61,11 +62,12 @@ async function getInitialTrackingData(id?: string) {
     if (!shipment) return null;
 
     const isDelhivery = isDelhiveryService(shipment.service, shipment.service_through, shipment.courier);
-    const cleanedHistoryWithPkg = sanitizeHistoryForCustomer(shipment.history, isDelhivery);
-    const cleanedCustomerUpdate = resolveCustomerEligibleUpdate(shipment.customer_update, cleanedHistoryWithPkg, isDelhivery);
-    let normalizedCurrentStatus = resolveCustomerCurrentStatus(shipment.current_status, cleanedHistoryWithPkg, cleanedCustomerUpdate, isDelhivery);
+    const isInternational = (shipment.shipment_type || '').trim().toLowerCase() === 'international';
+    const cleanedHistoryWithPkg = sanitizeHistoryForCustomer(shipment.history, isDelhivery, isInternational);
+    const cleanedCustomerUpdate = resolveCustomerEligibleUpdate(shipment.customer_update, cleanedHistoryWithPkg, isDelhivery, isInternational);
+    let normalizedCurrentStatus = resolveCustomerCurrentStatus(shipment.current_status, cleanedHistoryWithPkg, cleanedCustomerUpdate, isDelhivery, isInternational);
 
-    const resolvedStage = resolveMilestoneFromHistory(normalizedCurrentStatus, cleanedHistoryWithPkg, cleanedCustomerUpdate, isDelhivery);
+    const resolvedStage = resolveMilestoneFromHistory(normalizedCurrentStatus, cleanedHistoryWithPkg, cleanedCustomerUpdate, isDelhivery, isInternational);
     if (resolvedStage === 0) {
       if (normalizedCurrentStatus === 'In Transit' || normalizedCurrentStatus === 'Vehicle Departed') {
         normalizedCurrentStatus = cleanedCustomerUpdate?.toLowerCase().includes('manifest')
@@ -91,6 +93,7 @@ async function getInitialTrackingData(id?: string) {
       service_through: _omitServiceThrough,
       courier: _omitCourier,
       medium: _omitMedium,
+      shipment_type: _omitShipmentType,
       ...publicShipment
     } = shipment;
 
@@ -100,6 +103,7 @@ async function getInitialTrackingData(id?: string) {
       customer_update: cleanedCustomerUpdate,
       history: cleanedHistory,
       isDelhivery,
+      isInternational,
       isAir,
     }));
   } catch (err) {

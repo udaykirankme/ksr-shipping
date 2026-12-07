@@ -14,6 +14,11 @@ import { PremiumTimePicker } from "@/components/ui/PremiumTimePicker";
 import { formatDateToYYYYMMDD, formatIndianNumberString } from "@/lib/format";
 import { toBusinessTimeInput } from "@/lib/datetime";
 import {
+  sanitizeMobileNumberInput,
+  normalizePhoneForDomesticSwitch,
+  validateMobileNumber,
+} from '@/lib/phone';
+import {
   buildShipmentCreatedShareMessage,
   buildPackingCreatedShareMessage,
   openWhatsAppShare,
@@ -38,6 +43,7 @@ export default function NewShipmentPage() {
   const [createdId, setCreatedId] = useState<string | null>(null);
   const [entryType, setEntryType] = useState<'shipment' | 'packing'>('shipment');
   const [sameAsSender, setSameAsSender] = useState(false);
+  const [weightUnit, setWeightUnit] = useState<'kg' | 'g'>('kg');
 
   const [dbServices, setDbServices] = useState<ServiceItem[]>([]);
   const [dbServiceThrough, setDbServiceThrough] = useState<ServiceItem[]>([]);
@@ -69,7 +75,7 @@ export default function NewShipmentPage() {
     sender_phone: '',
     sender_email: '',
     sender_address: '',
-    sender_city: '',
+    sender_city: 'Hyderabad',
     sender_state: '',
     sender_pincode: '',
     sender_country: '',
@@ -109,14 +115,22 @@ export default function NewShipmentPage() {
     if (quoteId) {
       getQuote(quoteId)
         .then(quote => {
+          const rawApproxWeight = quote.approx_weight || '';
+          if (
+            rawApproxWeight &&
+            !/\b(?:kg|kgs|kilogram|kilograms)\b/i.test(rawApproxWeight) &&
+            /\b\d+(?:\.\d+)?\s*(?:g|gm|gms|gram|grams)\b/i.test(rawApproxWeight)
+          ) {
+            setWeightUnit('g');
+          }
           setFormData(prev => ({
             ...prev,
             sender_name: quote.name || '',
-            sender_phone: quote.phone || '',
+            sender_phone: quote.phone ? sanitizeMobileNumberInput(quote.phone) : '',
             sender_email: quote.email || '',
-            sender_city: quote.pickup_location || '', // mapping location to city for simplicity
+            sender_city: quote.pickup_location || 'Hyderabad', // mapping location to city for simplicity
             receiver_city: quote.drop_location || '',
-            weight: quote.approx_weight ? quote.approx_weight.replace(/[^0-9.]/g, '') : '',
+            weight: rawApproxWeight ? rawApproxWeight.replace(/[^0-9.]/g, '') : '',
             description: quote.package_description || '',
             internal_notes: quote.internal_notes || '',
             service_through: quote.preferred_courier || '',
@@ -240,6 +254,11 @@ export default function NewShipmentPage() {
         value = value.replace(/^0+/, '');
         if (value === '') value = '0';
       }
+    } else if (name === 'sender_phone' || name === 'receiver_phone') {
+      value = sanitizeMobileNumberInput(
+        value,
+        entryType === 'packing' ? 'Packing' : formData.shipment_type,
+      );
     }
     setFormData(prev => {
       const updated = { ...prev, [name]: value };
@@ -271,6 +290,16 @@ export default function NewShipmentPage() {
       const received = parseFloat(formData.received_amount);
       if (!formData.received_amount || isNaN(received) || received <= 0) {
         setError('Received Amount is mandatory and must be greater than 0');
+        return;
+      }
+      const packingPhoneError = validateMobileNumber(
+        formData.sender_phone,
+        'Contact Number',
+        'Packing',
+        false,
+      );
+      if (packingPhoneError) {
+        setError(packingPhoneError);
         return;
       }
 
@@ -324,10 +353,42 @@ export default function NewShipmentPage() {
       return;
     }
 
+    const senderPhoneError = validateMobileNumber(
+      formData.sender_phone,
+      'Sender Phone',
+      formData.shipment_type,
+      true,
+    );
+    if (senderPhoneError) {
+      setError(senderPhoneError);
+      return;
+    }
+
+    const receiverPhoneError = validateMobileNumber(
+      formData.receiver_phone,
+      'Receiver Phone',
+      formData.shipment_type,
+      true,
+    );
+    if (receiverPhoneError) {
+      setError(receiverPhoneError);
+      return;
+    }
+
     if (!formData.num_packages || parseInt(formData.num_packages) <= 0 || isNaN(parseInt(formData.num_packages))) {
       setError('Number of Boxes is required and must be at least 1');
       return;
     }
+
+    const parsedWeight = parseFloat(formData.weight);
+    if (!formData.weight || isNaN(parsedWeight) || parsedWeight <= 0) {
+      setError('Weight is required and must be greater than 0');
+      return;
+    }
+    const weightInKg =
+      weightUnit === 'g'
+        ? Math.round((parsedWeight / 1000) * 1000000) / 1000000
+        : parsedWeight;
     
     submittingRef.current = true;
     setLoading(true);
@@ -336,7 +397,7 @@ export default function NewShipmentPage() {
       const res = await shipmentService.createShipment({
         entry_type: 'shipment',
         ...formData,
-        weight: formData.weight ? parseFloat(formData.weight) : null,
+        weight: weightInKg,
         num_packages: parseInt(formData.num_packages),
         paid_amount: parseFloat(formData.paid_amount) || 0,
         received_amount: parseFloat(formData.received_amount) || 0,
@@ -395,6 +456,7 @@ export default function NewShipmentPage() {
               onClick={() => {
                 setCreatedId(null);
                 setSameAsSender(false);
+                setWeightUnit('kg');
                 manualOverrideTrackingRef.current = null;
                 setDetectedMatches([]);
                 setAutoDetectedForTracking(null);
@@ -408,6 +470,8 @@ export default function NewShipmentPage() {
                   miscellaneous_charges: '',
                   sender_name: '',
                   sender_phone: '',
+                  sender_city: 'Hyderabad',
+                  weight: '',
                   num_packages: '',
                   ...getCurrentBookedDateTime(),
                 }));
@@ -601,8 +665,10 @@ export default function NewShipmentPage() {
                   </label>
                   <input
                     type="tel"
+                    inputMode="numeric"
+                    maxLength={10}
                     name="sender_phone"
-                    placeholder="Enter contact number"
+                    placeholder="10-digit mobile number"
                     value={formData.sender_phone}
                     onChange={handleChange}
                     className="w-full rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all text-gray-900"
@@ -674,7 +740,15 @@ export default function NewShipmentPage() {
                       setFormData((prev) => ({
                         ...prev,
                         shipment_type: value,
-                        medium: value === 'International' ? 'Air' : prev.medium
+                        medium: value === 'International' ? 'Air' : prev.medium,
+                        sender_phone:
+                          value === 'Domestic'
+                            ? normalizePhoneForDomesticSwitch(prev.sender_phone)
+                            : prev.sender_phone,
+                        receiver_phone:
+                          value === 'Domestic'
+                            ? normalizePhoneForDomesticSwitch(prev.receiver_phone)
+                            : prev.receiver_phone,
                       }));
                     }}
                     options={[
@@ -844,7 +918,17 @@ export default function NewShipmentPage() {
                   <div className="grid grid-cols-2 gap-4">
                     <div>
                       <label className="block text-sm font-medium text-gray-700 mb-2">Phone <span className="text-red-500">*</span></label>
-                      <input required name="sender_phone" value={formData.sender_phone} onChange={handleChange} className="w-full rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all" />
+                      <input
+                        required
+                        type="tel"
+                        inputMode={formData.shipment_type === 'Domestic' ? 'numeric' : 'tel'}
+                        maxLength={formData.shipment_type === 'Domestic' ? 10 : 16}
+                        placeholder={formData.shipment_type === 'Domestic' ? '10-digit mobile number' : 'Mobile number'}
+                        name="sender_phone"
+                        value={formData.sender_phone}
+                        onChange={handleChange}
+                        className="w-full rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all"
+                      />
                     </div>
                     <div>
                       <label className="block text-sm font-medium text-gray-700 mb-2">Email</label>
@@ -881,7 +965,17 @@ export default function NewShipmentPage() {
                   <div className="grid grid-cols-2 gap-4">
                     <div>
                       <label className="block text-sm font-medium text-gray-700 mb-2">Phone <span className="text-red-500">*</span></label>
-                      <input required name="receiver_phone" value={formData.receiver_phone} onChange={handleChange} className="w-full rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all" />
+                      <input
+                        required
+                        type="tel"
+                        inputMode={formData.shipment_type === 'Domestic' ? 'numeric' : 'tel'}
+                        maxLength={formData.shipment_type === 'Domestic' ? 10 : 16}
+                        placeholder={formData.shipment_type === 'Domestic' ? '10-digit mobile number' : 'Mobile number'}
+                        name="receiver_phone"
+                        value={formData.receiver_phone}
+                        onChange={handleChange}
+                        className="w-full rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all"
+                      />
                     </div>
                     <div>
                       <label className="block text-sm font-medium text-gray-700 mb-2">Email</label>
@@ -918,22 +1012,42 @@ export default function NewShipmentPage() {
               <div className="bg-white rounded-3xl p-6 sm:p-8 border border-gray-100 shadow-sm flex flex-col justify-between">
                 <div>
                   <h2 className="text-lg font-semibold text-gray-900 mb-6">Package Details</h2>
-                  <div className="grid grid-cols-2 gap-4 sm:gap-6 mb-4">
-                    <div>
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 sm:gap-5 mb-4">
+                    <div className="sm:col-span-7">
                       <label className="h-10 flex items-end text-xs sm:text-sm font-medium text-gray-700 mb-2">
-                        <span>Weight (kg) <span className="text-red-500">*</span></span>
+                        <span>Weight ({weightUnit === 'kg' ? 'Kgs' : 'Grams'}) <span className="text-red-500">*</span></span>
                       </label>
-                      <input 
-                        required 
-                        type="number" 
-                        step="0.01" 
-                        name="weight" 
-                        value={formData.weight} 
-                        onChange={handleChange} 
-                        className="w-full h-11 rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all text-gray-900" 
-                      />
+                      <div className="flex items-center gap-2">
+                        <input 
+                          required 
+                          type="number" 
+                          step="any" 
+                          min="0"
+                          name="weight" 
+                          value={formData.weight} 
+                          onChange={handleChange} 
+                          className="min-w-0 flex-1 h-11 rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all text-gray-900" 
+                        />
+                        <PremiumSelect
+                          compact
+                          value={weightUnit}
+                          onChange={(value) => setWeightUnit(value as 'kg' | 'g')}
+                          options={[
+                            { label: "Kgs", value: "kg" },
+                            { label: "Grams", value: "g" },
+                          ]}
+                          placeholder="Unit"
+                          className="w-[92px] shrink-0"
+                          menuClassName="min-w-[128px] right-0"
+                        />
+                      </div>
+                      {weightUnit === 'g' && formData.weight && !isNaN(parseFloat(formData.weight)) && parseFloat(formData.weight) > 0 && (
+                        <p className="mt-1.5 text-xs text-gray-500">
+                          = {(Math.round((parseFloat(formData.weight) / 1000) * 1000000) / 1000000)} kg
+                        </p>
+                      )}
                     </div>
-                    <div>
+                    <div className="sm:col-span-5">
                       <label className="h-10 flex items-end text-xs sm:text-sm font-medium text-gray-700 mb-2">
                         <span>Number of Boxes <span className="text-red-500">*</span></span>
                       </label>

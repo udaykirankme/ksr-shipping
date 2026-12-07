@@ -6,6 +6,7 @@ import crypto from 'crypto';
 import { getDashboardStats } from '@/lib/dashboard-stats';
 import { getShipmentsList } from '@/lib/shipments-query';
 import { parseBusinessDateTime, parseCalendarDate, toBusinessDateInput, toBusinessTimeInput } from '@/lib/datetime';
+import { stripPhoneSeparators, validateMobileNumber } from '@/lib/phone';
 import { pushService } from '../push-service';
 import { revalidatePath } from 'next/cache';
 import { isDelhiveryService } from '@/lib/courier/aggregation';
@@ -697,6 +698,13 @@ router.post('/shipments', async (req, res) => {
       if (data.contact_number && !data.sender_phone) {
         data.sender_phone = data.contact_number;
       }
+      if (data.sender_phone) {
+        data.sender_phone = stripPhoneSeparators(String(data.sender_phone));
+        const packingPhoneErr = validateMobileNumber(data.sender_phone, 'Contact Number', 'Packing', false);
+        if (packingPhoneErr) {
+          return res.status(400).json({ success: false, message: packingPhoneErr });
+        }
+      }
       delete data.customer_name;
       delete data.contact_number;
 
@@ -757,6 +765,17 @@ router.post('/shipments', async (req, res) => {
 
     if (data.medium && !['Surface', 'Air'].includes(data.medium)) {
       return res.status(400).json({ success: false, message: 'Medium must be either Surface or Air' });
+    }
+
+    data.sender_phone = stripPhoneSeparators(String(data.sender_phone));
+    data.receiver_phone = stripPhoneSeparators(String(data.receiver_phone));
+    const createSenderPhoneErr = validateMobileNumber(data.sender_phone, 'Sender Phone', data.shipment_type, true);
+    if (createSenderPhoneErr) {
+      return res.status(400).json({ success: false, message: createSenderPhoneErr });
+    }
+    const createReceiverPhoneErr = validateMobileNumber(data.receiver_phone, 'Receiver Phone', data.shipment_type, true);
+    if (createReceiverPhoneErr) {
+      return res.status(400).json({ success: false, message: createReceiverPhoneErr });
     }
     
     if (data.paid_amount === undefined || data.paid_amount === null || data.paid_amount === '') {
@@ -998,6 +1017,18 @@ router.put('/shipments/:id', async (req, res) => {
     
     if (updateData.medium && !['Surface', 'Air'].includes(updateData.medium)) {
       return res.status(400).json({ success: false, message: 'Medium must be either Surface or Air' });
+    }
+
+    const effectiveShipmentType = (updateData.shipment_type || current.shipment_type || 'Domestic') as string;
+    updateData.sender_phone = stripPhoneSeparators(String(updateData.sender_phone));
+    updateData.receiver_phone = stripPhoneSeparators(String(updateData.receiver_phone));
+    const updateSenderPhoneErr = validateMobileNumber(updateData.sender_phone, 'Sender Phone', effectiveShipmentType, true);
+    if (updateSenderPhoneErr) {
+      return res.status(400).json({ success: false, message: updateSenderPhoneErr });
+    }
+    const updateReceiverPhoneErr = validateMobileNumber(updateData.receiver_phone, 'Receiver Phone', effectiveShipmentType, true);
+    if (updateReceiverPhoneErr) {
+      return res.status(400).json({ success: false, message: updateReceiverPhoneErr });
     }
     
     if (updateData.paid_amount === undefined || updateData.paid_amount === null || updateData.paid_amount === '') {

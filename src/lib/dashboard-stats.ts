@@ -1,7 +1,6 @@
 import { prisma } from '@/lib/db';
 import { getBusinessMonthRange } from '@/lib/datetime';
-import { resolveMilestoneFromHistory } from '@/lib/courier/normalization';
-import { isDelhiveryService } from '@/lib/courier/aggregation';
+import { resolveTrackingMilestoneStage } from '@/lib/courier/stage-resolver';
 
 export type DashboardStats = {
   createdShipments: number;
@@ -63,7 +62,9 @@ export async function getDashboardStats(month?: number, year?: number): Promise<
         service: true,
         service_through: true,
         courier: true,
+        shipment_type: true,
         history: {
+          orderBy: [{ occurred_at: 'desc' }, { created_at: 'desc' }],
           select: {
             status: true,
             note: true,
@@ -98,8 +99,7 @@ export async function getDashboardStats(month?: number, year?: number): Promise<
 
   const stageCounts: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0 };
   for (const s of activeShipmentsForStages) {
-    const isDelhivery = isDelhiveryService(s.service, s.service_through, s.courier);
-    const stage = resolveMilestoneFromHistory(s.current_status, s.history, s.customer_update, isDelhivery);
+    const stage = resolveTrackingMilestoneStage(s);
     if (stage >= 0 && stage <= 4) {
       stageCounts[stage] = (stageCounts[stage] || 0) + 1;
     }

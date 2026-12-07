@@ -33,6 +33,11 @@ import { PremiumDatePicker } from "@/components/ui/PremiumDatePicker";
 import { PremiumTimePicker } from "@/components/ui/PremiumTimePicker";
 import { ServicesApi, ServiceThroughApi, ServiceItem } from '@/lib/services-api';
 import {
+  sanitizeMobileNumberInput,
+  normalizePhoneForDomesticSwitch,
+  validateMobileNumber,
+} from '@/lib/phone';
+import {
   buildStatusUpdateShareMessage,
   openWhatsAppShare,
 } from '@/lib/whatsapp-share';
@@ -513,6 +518,11 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
         value = value.replace(/^0+/, '');
         if (value === '') value = '0';
       }
+    } else if (name === 'sender_phone' || name === 'receiver_phone') {
+      value = sanitizeMobileNumberInput(
+        value,
+        formData.shipment_type || shipment?.shipment_type,
+      );
     }
     setFormData((prev: any) => {
       const updated = { ...prev, [name]: value };
@@ -638,6 +648,38 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
       return;
     }
 
+    const effectiveShipmentType = formData.shipment_type || shipment?.shipment_type || 'Domestic';
+    const normalizedSenderPhone =
+      effectiveShipmentType === 'Domestic'
+        ? normalizePhoneForDomesticSwitch(String(formData.sender_phone || ''))
+        : sanitizeMobileNumberInput(String(formData.sender_phone || ''), effectiveShipmentType);
+    const normalizedReceiverPhone =
+      effectiveShipmentType === 'Domestic'
+        ? normalizePhoneForDomesticSwitch(String(formData.receiver_phone || ''))
+        : sanitizeMobileNumberInput(String(formData.receiver_phone || ''), effectiveShipmentType);
+
+    const senderPhoneError = validateMobileNumber(
+      normalizedSenderPhone,
+      'Sender Phone',
+      effectiveShipmentType,
+      true,
+    );
+    if (senderPhoneError) {
+      setError(senderPhoneError);
+      return;
+    }
+
+    const receiverPhoneError = validateMobileNumber(
+      normalizedReceiverPhone,
+      'Receiver Phone',
+      effectiveShipmentType,
+      true,
+    );
+    if (receiverPhoneError) {
+      setError(receiverPhoneError);
+      return;
+    }
+
     setLoading(true);
 
     try {
@@ -650,6 +692,8 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
 
       const updated = await shipmentService.updateShipment(shipmentId, {
         ...submitData,
+        sender_phone: normalizedSenderPhone,
+        receiver_phone: normalizedReceiverPhone,
         official_tracking_id: formData.official_tracking_id.trim(),
         booked_date: finalBookedDate,
         weight: formData.weight ? parseFloat(formData.weight) : null,
@@ -1457,7 +1501,15 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
                       setFormData((prev: any) => ({
                         ...prev,
                         shipment_type: value,
-                        medium: value === 'International' ? 'Air' : prev.medium
+                        medium: value === 'International' ? 'Air' : prev.medium,
+                        sender_phone:
+                          value === 'Domestic'
+                            ? normalizePhoneForDomesticSwitch(String(prev.sender_phone || ''))
+                            : prev.sender_phone,
+                        receiver_phone:
+                          value === 'Domestic'
+                            ? normalizePhoneForDomesticSwitch(String(prev.receiver_phone || ''))
+                            : prev.receiver_phone,
                       }));
                     }}
                     options={[
@@ -1696,7 +1748,18 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
                   </div>
                   <div>
                     <label className="block text-sm font-medium text-gray-700 mb-2">Phone <span className="text-red-500">*</span></label>
-                    <input required name="sender_phone" value={formData.sender_phone || ''} onChange={handleChange} disabled={isDelivered || !isEditing} className="w-full rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all disabled:bg-gray-50 disabled:text-gray-500" />
+                    <input
+                      required
+                      type="tel"
+                      inputMode={(formData.shipment_type || shipment?.shipment_type) === 'Domestic' ? 'numeric' : 'tel'}
+                      maxLength={(formData.shipment_type || shipment?.shipment_type) === 'Domestic' ? 10 : 16}
+                      placeholder={(formData.shipment_type || shipment?.shipment_type) === 'Domestic' ? '10-digit mobile number' : 'Mobile number'}
+                      name="sender_phone"
+                      value={formData.sender_phone || ''}
+                      onChange={handleChange}
+                      disabled={isDelivered || !isEditing}
+                      className="w-full rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all disabled:bg-gray-50 disabled:text-gray-500"
+                    />
                   </div>
                   <div>
                     <label className="block text-sm font-medium text-gray-700 mb-2">City <span className="text-red-500">*</span></label>
@@ -1715,7 +1778,18 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
                   </div>
                   <div>
                     <label className="block text-sm font-medium text-gray-700 mb-2">Phone <span className="text-red-500">*</span></label>
-                    <input required name="receiver_phone" value={formData.receiver_phone || ''} onChange={handleChange} disabled={isDelivered || !isEditing} className="w-full rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all disabled:bg-gray-50 disabled:text-gray-500" />
+                    <input
+                      required
+                      type="tel"
+                      inputMode={(formData.shipment_type || shipment?.shipment_type) === 'Domestic' ? 'numeric' : 'tel'}
+                      maxLength={(formData.shipment_type || shipment?.shipment_type) === 'Domestic' ? 10 : 16}
+                      placeholder={(formData.shipment_type || shipment?.shipment_type) === 'Domestic' ? '10-digit mobile number' : 'Mobile number'}
+                      name="receiver_phone"
+                      value={formData.receiver_phone || ''}
+                      onChange={handleChange}
+                      disabled={isDelivered || !isEditing}
+                      className="w-full rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all disabled:bg-gray-50 disabled:text-gray-500"
+                    />
                   </div>
                   <div>
                     <label className="block text-sm font-medium text-gray-700 mb-2">City <span className="text-red-500">*</span></label>
@@ -1872,7 +1946,7 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
                       <input 
                         required 
                         type="number" 
-                        step="0.01" 
+                        step="any" 
                         name="weight" 
                         value={formData.weight || ''} 
                         onChange={handleChange} 

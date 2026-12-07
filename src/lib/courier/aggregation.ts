@@ -1,6 +1,9 @@
 import { sanitizeCustomerHistoryNote, sanitizeHistoryForCustomer } from './identity';
 import { isExceptionStatus, isRoutineOperationalStatus, normalizeOperationalStatus } from './normalization';
-import { stripGluedTrackingMoreFragments } from './trackingmore-normalizer';
+import {
+  resolveMisclassifiedOutForDeliveryStatus,
+  stripGluedTrackingMoreFragments,
+} from './trackingmore-normalizer';
 
 export interface RawTrackingScan {
   status: string;
@@ -48,6 +51,8 @@ export interface AggregationOptions {
   courier?: string | null;
   /** Explicit flag indicating whether this is a Delhivery B2B or B2C shipment */
   isDelhivery?: boolean;
+  /** Explicit flag indicating whether this is an International shipment */
+  isInternational?: boolean;
 }
 
 /**
@@ -291,8 +296,10 @@ export function aggregateTrackingHistory(
     ? options.isDelhivery
     : isDelhiveryService(options.service, options.serviceThrough, options.courier);
 
+  const isInternational = Boolean(options.isInternational);
+
   // 2. Deduplicate identical physical events delivered across webhook and sync API
-  const dedupedScans = sanitizeHistoryForCustomer(rawEvents, isDelhivery);
+  const dedupedScans = sanitizeHistoryForCustomer(rawEvents, isDelhivery, isInternational);
 
   interface ParsedScan {
     status: string;
@@ -312,12 +319,12 @@ export function aggregateTrackingHistory(
     const isManual = Boolean(evt.is_manual);
     const noteForCheck = isManual ? undefined : evt.note;
 
-    // Absolute public exception suppression
-    if (isExceptionStatus(evt.status, noteForCheck)) {
+    // Absolute public exception suppression (Domestic shipments only)
+    if (!isInternational && isExceptionStatus(evt.status, noteForCheck)) {
       continue;
     }
-    // Unknown event safety suppression
-    if (!isRoutineOperationalStatus(evt.status, noteForCheck)) {
+    // Unknown event safety suppression (Domestic shipments only)
+    if (!isInternational && !isRoutineOperationalStatus(evt.status, noteForCheck)) {
       continue;
     }
 
@@ -345,9 +352,12 @@ export function aggregateTrackingHistory(
       // Services other than Delhivery B2B and B2C:
       // Keep canonical normStatus for milestone bucketing while surfacing clean scan titles & notes
       const rawStatusTrimmed = (evt.status || '').trim();
-      normStatus = rawStatusTrimmed
+      const baseStatus = rawStatusTrimmed
         ? toTitleCase(rawStatusTrimmed.replace(/_/g, ' '))
         : normalizeOperationalStatus(evt.status, isManual ? undefined : cleanNote);
+      normStatus = isManual
+        ? baseStatus
+        : resolveMisclassifiedOutForDeliveryStatus(baseStatus, cleanNote);
       const extracted = extractNonDelhiveryHeadlineAndNote(normStatus, cleanNote, isManual);
       headline = extracted.headline;
       canonicalAction = headline;

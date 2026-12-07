@@ -13,6 +13,7 @@ import { formatCurrency, formatDate } from "@/lib/format";
 import { useConfirm } from "@/components/ui/confirm-modal";
 import { NavigationProgress } from "@/components/ui/navigation-progress";
 import { cn } from "@/lib/utils";
+import { getNonDelhiveryMilestoneStage } from "@/lib/courier/normalization";
 import { TrackingAlertModal } from "@/components/admin/TrackingAlertModal";
 import {
   TrackingAlertItem,
@@ -71,13 +72,7 @@ export function ShipmentListClient({
     if (!status) return '';
     if (status === 'Non-delivered') return 'Non-delivered';
     if (status.startsWith('stage:')) return status;
-    const s = status.trim().toLowerCase();
-    if (s === 'delivered' || s.includes('delivered')) return 'stage:4';
-    if (s.includes('out for delivery') || s === 'dispatched') return 'stage:3';
-    if (s.includes('transit') || s.includes('hub') || s.includes('depart') || s.includes('received')) return 'stage:2';
-    if (s.includes('pick') || s.includes('shipped') || s.includes('bag')) return 'stage:1';
-    if (s.includes('creat') || s.includes('manifest')) return 'stage:0';
-    return status;
+    return `stage:${getNonDelhiveryMilestoneStage(status)}`;
   };
 
   const getInitialFilter = () => {

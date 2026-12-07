@@ -1,5 +1,6 @@
 import { prisma } from '@/lib/db';
 import type { Prisma } from '@prisma/client';
+import { resolveTrackingMilestoneStage } from '@/lib/courier/stage-resolver';
 
 export const SHIPMENT_LIST_SELECT = {
   id: true,
@@ -32,32 +33,26 @@ export type ShipmentListFilters = {
   limit?: number;
 };
 
-const STAGE_STATUS_MAP: Record<number, string[]> = {
-  0: ['Shipment Created', 'Manifested', 'Manifest Uploaded', 'Ready to Ship', 'Label Created', 'Order Created', 'Not Picked', 'Pickup Scheduled'],
-  1: ['Picked Up', 'Shipped', 'Shipment Bagged', 'Shipment Received'],
-  2: ['In Transit', 'At Hub', 'Vehicle Departed', 'Vehicle Departed from Client Location', 'Trip Arrived', 'Left Origin', 'Pending'],
-  3: ['Out For Delivery', 'Dispatched'],
-  4: ['Delivered', 'Successfully Delivered'],
-};
+function resolveRequestedStage(filters: ShipmentListFilters): number | undefined {
+  const rawStage =
+    filters.stage !== undefined && filters.stage !== ''
+      ? typeof filters.stage === 'string'
+        ? parseInt(filters.stage, 10)
+        : filters.stage
+      : filters.status?.startsWith('stage:')
+        ? parseInt(filters.status.replace('stage:', ''), 10)
+        : undefined;
 
-function buildShipmentListWhere(filters: ShipmentListFilters): Prisma.ShipmentWhereInput {
+  if (rawStage !== undefined && !isNaN(rawStage) && rawStage >= 0 && rawStage <= 4) {
+    return rawStage;
+  }
+  return undefined;
+}
+
+function buildBaseShipmentListWhere(filters: ShipmentListFilters): Prisma.ShipmentWhereInput {
   const where: Prisma.ShipmentWhereInput = {
     is_active: filters.isActive ?? true,
   };
-
-  const stageVal = filters.stage !== undefined && filters.stage !== ''
-    ? (typeof filters.stage === 'string' ? parseInt(filters.stage, 10) : filters.stage)
-    : (filters.status?.startsWith('stage:') ? parseInt(filters.status.replace('stage:', ''), 10) : undefined);
-
-  if (stageVal !== undefined && !isNaN(stageVal) && STAGE_STATUS_MAP[stageVal]) {
-    where.current_status = { in: STAGE_STATUS_MAP[stageVal] };
-  } else if (filters.status) {
-    if (filters.status === 'Non-delivered') {
-      where.current_status = { notIn: ['Delivered', 'Successfully Delivered'] };
-    } else {
-      where.current_status = filters.status;
-    }
-  }
 
   if (filters.courier) {
     where.courier = filters.courier;
@@ -96,7 +91,62 @@ export async function getShipmentsList(filters: ShipmentListFilters = {}) {
   const page = filters.page ?? 1;
   const limit = filters.limit ?? 10;
   const skip = (page - 1) * limit;
-  const where = buildShipmentListWhere(filters);
+  const where = buildBaseShipmentListWhere(filters);
+  const requestedStage = resolveRequestedStage(filters);
+  const isNonDelivered = requestedStage === undefined && filters.status === 'Non-delivered';
+
+  // Stage and Non-delivered filters evaluate the exact same milestone stage logic
+  // used on the public tracking page (/track), rather than a static current_status map.
+  if (requestedStage !== undefined || isNonDelivered) {
+    const candidates = await prisma.shipment.findMany({
+      where,
+      select: {
+        ...SHIPMENT_LIST_SELECT,
+        customer_update: true,
+        service_through: true,
+        shipment_type: true,
+        history: {
+          orderBy: [{ occurred_at: 'desc' }, { created_at: 'desc' }],
+          select: {
+            status: true,
+            note: true,
+            location: true,
+            occurred_at: true,
+            updated_by: true,
+          },
+        },
+      },
+      orderBy: [{ booked_date: 'desc' }, { created_at: 'desc' }],
+    });
+
+    const matched = candidates.filter((shipment) => {
+      const stage = resolveTrackingMilestoneStage(shipment);
+      return requestedStage !== undefined ? stage === requestedStage : stage < 4;
+    });
+
+    const total = matched.length;
+    const paged = matched.slice(skip, skip + limit).map((item) => {
+      const {
+        customer_update: _omitCustomerUpdate,
+        service_through: _omitServiceThrough,
+        shipment_type: _omitShipmentType,
+        history: _omitHistory,
+        ...listItem
+      } = item;
+      return listItem;
+    });
+
+    return {
+      shipments: JSON.parse(JSON.stringify(paged)),
+      total,
+      page,
+      limit,
+    };
+  }
+
+  if (filters.status) {
+    where.current_status = filters.status;
+  }
 
   const [shipments, total] = await Promise.all([
     prisma.shipment.findMany({

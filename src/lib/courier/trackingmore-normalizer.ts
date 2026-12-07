@@ -200,7 +200,9 @@ function classifyNonDeliveryDetail(detailLower: string): KSRTrackingStatus | str
     detailLower.includes('dispatched') ||
     detailLower.includes('departed') ||
     detailLower.includes('arrived') ||
-    detailLower.includes('received')
+    detailLower.includes('received') ||
+    detailLower.includes('processing centre') ||
+    detailLower.includes('processing center')
   ) {
     return 'In Transit';
   }
@@ -264,15 +266,36 @@ function resolveOutForDeliveryStatus(
   subLower: string,
   detailLower: string
 ): KSRTrackingStatus | string {
-  // Upstream TrackingMore V5 maps carrier scans like "At Processing Centre, Scheduled for delivery"
-  // into out_for_delivery even though the shipment has not gone out for physical delivery yet.
-  if (
-    isScheduledForDeliveryText(`${subLower} ${detailLower}`) &&
-    !hasExplicitOutForDeliveryText(detailLower)
-  ) {
-    return classifyNonDeliveryDetail(detailLower) || 'In Transit';
+  // Upstream TrackingMore V5 mis-tags routine transit/hub/scheduled scans
+  // (e.g. "On The Way", "At Processing Centre, Scheduled for delivery") as out_for_delivery.
+  if (!hasExplicitOutForDeliveryText(detailLower)) {
+    if (detailLower) {
+      const nonOfdStatus = classifyNonDeliveryDetail(detailLower);
+      if (nonOfdStatus) {
+        return nonOfdStatus;
+      }
+      if (isScheduledForDeliveryText(`${subLower} ${detailLower}`)) {
+        return 'In Transit';
+      }
+    } else if (isScheduledForDeliveryText(subLower)) {
+      return 'In Transit';
+    }
   }
   return 'Out For Delivery';
+}
+
+export function resolveMisclassifiedOutForDeliveryStatus(
+  status: string,
+  detailText?: string | null
+): string {
+  const cleanStatus = (status || '').trim();
+  const s = cleanStatus.toLowerCase();
+  const detail = (detailText || '').trim().toLowerCase();
+  if (!detail) return cleanStatus;
+  if (s === 'out for delivery' || s === 'out_for_delivery' || s === 'ofd') {
+    return String(resolveOutForDeliveryStatus('', detail));
+  }
+  return cleanStatus;
 }
 
 /**
@@ -353,7 +376,11 @@ export function mapTrackingMoreStatus(
       return classifyRoutineCheckpointText(combined) || 'Shipment Created';
 
     case 'in_transit': {
-      if (ms === 'out_for_delivery') {
+      if (
+        ms === 'out_for_delivery' ||
+        sub.includes('out_for_delivery') ||
+        sub.includes('out for delivery')
+      ) {
         return resolveOutForDeliveryStatus(sub, detail);
       }
       if (isScheduledForDeliveryText(`${sub} ${detail}`) && !hasExplicitOutForDeliveryText(detail)) {
@@ -381,7 +408,11 @@ export function mapTrackingMoreStatus(
       return classifyRoutineCheckpointText(combined) || 'Shipment Created';
 
     default: {
-      if (ms === 'out_for_delivery') {
+      if (
+        ms === 'out_for_delivery' ||
+        sub.includes('out_for_delivery') ||
+        sub.includes('out for delivery')
+      ) {
         return resolveOutForDeliveryStatus(sub, detail);
       }
       if (isScheduledForDeliveryText(`${sub} ${detail}`) && !hasExplicitOutForDeliveryText(detail)) {

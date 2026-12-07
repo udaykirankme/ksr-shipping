@@ -160,7 +160,8 @@ export function isDuplicateEvent(
  */
 export function sanitizeHistoryForCustomer<T extends { status: string; location?: string | null; note?: string | null; occurred_at: Date | string; updated_by?: string | null; is_manual?: boolean }>(
   history: T[],
-  isDelhivery: boolean = true
+  isDelhivery: boolean = true,
+  isInternational: boolean = false
 ): (Omit<T, 'updated_by'> & { is_manual?: boolean })[] {
   const result: (Omit<T, 'updated_by'> & { is_manual?: boolean })[] = [];
 
@@ -168,9 +169,9 @@ export function sanitizeHistoryForCustomer<T extends { status: string; location?
     const isManual = Boolean(item.is_manual || item.updated_by);
     const { updated_by: _omitUpdatedBy, ...restItem } = item;
 
-    // Exclude exception events from public customer consumption;
-    // for admin-entered history entries, only check the status itself so custom notes (e.g. delivery attempts) are preserved.
-    if (isExceptionStatus(item.status, isManual ? undefined : item.note)) {
+    // Exclude exception events from public customer view for Domestic shipments only;
+    // for International shipments, keep courier/exception statuses visible to the customer.
+    if (!isInternational && isExceptionStatus(item.status, isManual ? undefined : item.note)) {
       continue;
     }
     const cleanNote = sanitizeCustomerHistoryNote(item.note);
@@ -179,11 +180,11 @@ export function sanitizeHistoryForCustomer<T extends { status: string; location?
     let finalStatus: string;
     if (isDelhivery) {
       const normalizedStatus = normalizeOperationalStatus(item.status, isManual ? undefined : cleanNote);
-      if (isExceptionStatus(normalizedStatus, isManual ? undefined : cleanNote)) {
+      if (!isInternational && isExceptionStatus(normalizedStatus, isManual ? undefined : cleanNote)) {
         continue;
       }
-      // Unknown event safety suppression for public customer history
-      if (!isRoutineOperationalStatus(normalizedStatus, isManual ? undefined : cleanNote)) {
+      // Unknown event safety suppression for public customer history (Domestic only)
+      if (!isInternational && !isRoutineOperationalStatus(normalizedStatus, isManual ? undefined : cleanNote)) {
         continue;
       }
       finalStatus = normalizedStatus;

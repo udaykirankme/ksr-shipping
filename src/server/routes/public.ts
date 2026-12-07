@@ -65,6 +65,7 @@ router.post('/track', apiLimiter, async (req, res) => {
         receiver_city: true,
         booked_date: true,
         medium: true,
+        shipment_type: true,
         num_packages: true,
         service: true,
         service_through: true,
@@ -92,14 +93,15 @@ router.post('/track', apiLimiter, async (req, res) => {
     }
 
     const isDelhivery = isDelhiveryService(shipment.service, shipment.service_through, shipment.courier);
-    const cleanedHistoryWithPkg = sanitizeHistoryForCustomer(shipment.history, isDelhivery);
-    const cleanedCustomerUpdate = resolveCustomerEligibleUpdate(shipment.customer_update, cleanedHistoryWithPkg, isDelhivery);
-    let normalizedCurrentStatus = resolveCustomerCurrentStatus(shipment.current_status, cleanedHistoryWithPkg, cleanedCustomerUpdate, isDelhivery);
+    const isInternational = (shipment.shipment_type || '').trim().toLowerCase() === 'international';
+    const cleanedHistoryWithPkg = sanitizeHistoryForCustomer(shipment.history, isDelhivery, isInternational);
+    const cleanedCustomerUpdate = resolveCustomerEligibleUpdate(shipment.customer_update, cleanedHistoryWithPkg, isDelhivery, isInternational);
+    let normalizedCurrentStatus = resolveCustomerCurrentStatus(shipment.current_status, cleanedHistoryWithPkg, cleanedCustomerUpdate, isDelhivery, isInternational);
 
     // Ensure milestone consistency: if the complete history reveals that the shipment is only
     // manifested/created (no pickup or transit has occurred), do not allow stale DB status
     // like "In Transit" to be exposed to the customer
-    const resolvedStage = resolveMilestoneFromHistory(normalizedCurrentStatus, cleanedHistoryWithPkg, cleanedCustomerUpdate, isDelhivery);
+    const resolvedStage = resolveMilestoneFromHistory(normalizedCurrentStatus, cleanedHistoryWithPkg, cleanedCustomerUpdate, isDelhivery, isInternational);
     if (resolvedStage === 0) {
       if (normalizedCurrentStatus === 'In Transit' || normalizedCurrentStatus === 'Vehicle Departed') {
         normalizedCurrentStatus = cleanedCustomerUpdate?.toLowerCase().includes('manifest')
@@ -125,6 +127,7 @@ router.post('/track', apiLimiter, async (req, res) => {
       service_through: _omitServiceThrough,
       courier: _omitCourier,
       medium: _omitMedium,
+      shipment_type: _omitShipmentType,
       ...publicShipment
     } = shipment;
 
@@ -136,6 +139,7 @@ router.post('/track', apiLimiter, async (req, res) => {
         customer_update: cleanedCustomerUpdate,
         history: cleanedHistory,
         isDelhivery,
+        isInternational,
         isAir,
       },
     });

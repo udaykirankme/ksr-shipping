@@ -60,6 +60,7 @@ interface TrackingData {
   booked_date?: string | null;
   num_packages?: number | null;
   isDelhivery?: boolean;
+  isInternational?: boolean;
   isAir?: boolean;
   current_location?: string | null;
   history: TrackingHistoryEvent[];
@@ -198,6 +199,9 @@ const getDynamicMessage = (
     case "return out for delivery":
       return <>This shipment is out for delivery to return to {fromName}.</>;
     default:
+      if (isExceptionStatus(status)) {
+        return <>There is an operational update on your shipment from {fromName} to {toName}. Please review the latest update below.</>;
+      }
       return <>Your shipment from {fromName} to {toName} is currently in transit.</>;
   }
 };
@@ -569,6 +573,7 @@ export default function TrackResult({
   }, [trackingId, initialData, searchedId]);
 
   const isDelhivery = Boolean(data?.isDelhivery);
+  const isInternational = Boolean(data?.isInternational);
 
   const isAir = useMemo(() => (data ? isAirShipment(data) : false), [data]);
 
@@ -578,9 +583,10 @@ export default function TrackResult({
       data.current_status,
       data.history,
       data.customer_update,
-      isDelhivery
+      isDelhivery,
+      isInternational
     );
-  }, [data, isDelhivery]);
+  }, [data, isDelhivery, isInternational]);
 
   const isDelivered = useMemo(() => {
     if (!data) return false;
@@ -798,9 +804,10 @@ export default function TrackResult({
       data.current_status,
       data.history,
       data.customer_update,
-      isDelhivery
+      isDelhivery,
+      isInternational
     );
-  }, [data, isDelhivery]);
+  }, [data, isDelhivery, isInternational]);
 
   // Aggregate tracking history into grouped timeline events using existing aggregation logic
   const aggregatedGroups = useMemo(() => {
@@ -808,8 +815,9 @@ export default function TrackResult({
     return aggregateTrackingHistory(data.history, {
       maxShipmentPackages: data.num_packages || undefined,
       isDelhivery,
+      isInternational,
     });
-  }, [data, isDelhivery]);
+  }, [data, isDelhivery, isInternational]);
 
   // Bucket aggregated groups into the 5 milestone stages (0 to 4) monotonically
   const milestoneGroups = useMemo(() => {
@@ -851,9 +859,7 @@ export default function TrackResult({
         !g.status.toLowerCase().includes("creat") &&
         !g.status.toLowerCase().includes("manifest")
           ? activeMilestone
-          : rawStage >= activeMilestone
-          ? rawStage
-          : activeMilestone;
+          : rawStage;
 
       buckets[assignedStage].push(g);
     }
