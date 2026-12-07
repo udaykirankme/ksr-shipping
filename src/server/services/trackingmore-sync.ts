@@ -93,11 +93,13 @@ async function withTrackingMoreImportLock<T>(
   fn: () => Promise<T>
 ): Promise<T> {
   const cleanCode = courierCode.trim().toLowerCase();
-  const cleanNumber = trackingNumber.trim().toUpperCase();
+  const lockNamespace = `tm:${cleanCode}`;
+  const lockKey = trackingNumber.trim().toUpperCase();
 
   return prisma.$transaction(
     async (tx) => {
-      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`tm:${cleanCode}`}), hashtext(${cleanNumber}))`;
+      // pg_advisory_xact_lock returns void; $executeRaw avoids Prisma column deserialization errors.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockNamespace}), hashtext(${lockKey}))`;
       return fn();
     },
     { maxWait: 10000, timeout: 25000 }
