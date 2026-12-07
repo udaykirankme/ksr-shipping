@@ -35,7 +35,13 @@ export interface TrackingMoreV5Package {
   scheduled_delivery_date?: string | null;
   estimated_delivery_date?: TrackingMoreEstimatedDeliveryRange | string | null;
   delivery_date?: string | null;
+  archived?: boolean;
+  is_archived?: boolean;
   events?: TrackingMoreV5Event[] | null;
+}
+
+function isArchivedPackage(pkg: TrackingMoreV5Package | null | undefined): boolean {
+  return Boolean(pkg?.archived === true || pkg?.is_archived === true);
 }
 
 export interface TrackingMoreCreateOptions {
@@ -230,15 +236,27 @@ export async function createTracking(
       return { ok: true, duplicate: true, tracking: existing };
     }
 
+    const nonDuplicateErrors = errorList.filter((errItem) => errItem?.error_code !== 1214001);
+    if (nonDuplicateErrors.length > 0) {
+      const firstErr = nonDuplicateErrors[0];
+      const errCode = firstErr?.error_code ?? metaCode ?? response.status;
+      const errText =
+        firstErr?.error_message || json.meta?.message || response.statusText || `HTTP ${response.status}`;
+      const formatted = `TrackingMore import error (${errCode}): ${errText}`;
+      console.warn(`[TrackingMore V5] createTracking failed for ${cleanCode}: ${formatted}`);
+      return { ok: false, tracking: null, error: formatted };
+    }
+
     if (metaCode === 0) {
       return { ok: true, tracking: null };
     }
 
     const firstErrorMsg =
-      errorList[0]?.error_message || json.meta?.message || response.statusText || `HTTP ${response.status}`;
+      json.meta?.message || response.statusText || `HTTP ${response.status}`;
     if (metaCode === 1210000 || metaCode === 1210001 || !response.ok || (metaCode !== undefined && metaCode !== 0)) {
-      console.warn(`[TrackingMore V5] createTracking failed for ${cleanCode} (${metaCode ?? response.status}): ${firstErrorMsg}`);
-      return { ok: false, tracking: null, error: firstErrorMsg };
+      const formatted = `TrackingMore import error (${metaCode ?? response.status}): ${firstErrorMsg}`;
+      console.warn(`[TrackingMore V5] createTracking failed for ${cleanCode}: ${formatted}`);
+      return { ok: false, tracking: null, error: formatted };
     }
 
     return { ok: true, tracking: null };
@@ -317,12 +335,18 @@ export async function lookupTracking(
         return { status: 'not_found', tracking: null, code: metaCode ?? 0 };
       }
       const match = data.find(
-        (item) => (item?.tracking_number || '').trim().toLowerCase() === cleanNumber.toLowerCase()
+        (item) =>
+          (item?.tracking_number || '').trim().toLowerCase() === cleanNumber.toLowerCase() &&
+          !isArchivedPackage(item)
       );
-      const found = match ?? data[0] ?? null;
-      return found
-        ? { status: 'found', tracking: found, code: metaCode ?? 0 }
+      return match
+        ? { status: 'found', tracking: match, code: metaCode ?? 0 }
         : { status: 'not_found', tracking: null, code: metaCode ?? 0 };
+    }
+
+    const singleNumber = (data.tracking_number || '').trim().toLowerCase();
+    if ((singleNumber && singleNumber !== cleanNumber.toLowerCase()) || isArchivedPackage(data)) {
+      return { status: 'not_found', tracking: null, code: metaCode ?? 0 };
     }
 
     return { status: 'found', tracking: data, code: metaCode ?? 0 };

@@ -488,33 +488,38 @@ export async function syncShipmentWithTrackingMore(
 
   const lookup = await lookupTracking(officialTrackingId, courierCode);
   let trackingItem: TrackingMoreV5Package | null = lookup.tracking;
+  let skippedImportReason: string | undefined;
 
   const shipmentAgeMs = now.getTime() - shipment.created_at.getTime();
-  if (
-    lookup.status === 'not_found' &&
-    options?.createIfMissing &&
-    shipmentAgeMs > REIMPORT_MIN_AGE_MS
-  ) {
-    const createRes = await createTrackingWithCooldown(
-      officialTrackingId,
-      courierCode,
-      shipment.receiver_pincode
-    );
-    if (!createRes.ok && !createRes.skipped) {
-      const errMsg = createRes.error || 'TrackingMore import failed';
-      console.warn(`[TrackingMore V5] createTracking failed during sync for ${shipment.tracking_id}: ${errMsg}`);
-      return {
-        success: false,
-        reason: errMsg,
-        shipment_id: shipment.tracking_id,
-        new_events: 0,
-        current_status: shipment.current_status,
-        estimated_delivery: shipment.estimated_delivery,
-        last_sync_at: shipment.updated_at,
-        last_scan_at: shipment.history[0]?.occurred_at ?? null,
-      };
+  if (lookup.status === 'not_found') {
+    if (options?.createIfMissing && shipmentAgeMs > REIMPORT_MIN_AGE_MS) {
+      const createRes = await createTrackingWithCooldown(
+        officialTrackingId,
+        courierCode,
+        shipment.receiver_pincode
+      );
+      if (!createRes.ok && !createRes.skipped) {
+        const errMsg = createRes.error || 'TrackingMore import failed';
+        console.warn(`[TrackingMore V5] createTracking failed during sync for ${shipment.tracking_id}: ${errMsg}`);
+        return {
+          success: false,
+          reason: errMsg,
+          shipment_id: shipment.tracking_id,
+          new_events: 0,
+          current_status: shipment.current_status,
+          estimated_delivery: shipment.estimated_delivery,
+          last_sync_at: shipment.updated_at,
+          last_scan_at: shipment.history[0]?.occurred_at ?? null,
+        };
+      }
+      if (createRes.skipped) {
+        skippedImportReason = 'Import skipped by recent cooldown; awaiting TrackingMore indexing';
+      }
+      trackingItem = createRes.tracking;
+    } else {
+      skippedImportReason =
+        'Not found in TrackingMore yet; awaiting initial indexing window (retry after 5 minutes)';
     }
-    trackingItem = createRes.tracking;
   }
 
   if (lookup.status === 'error' && !trackingItem) {
@@ -534,6 +539,7 @@ export async function syncShipmentWithTrackingMore(
   if (!trackingItem) {
     return {
       success: true,
+      ...(skippedImportReason ? { skipped: true, reason: skippedImportReason } : {}),
       shipment_id: shipment.tracking_id,
       new_events: 0,
       current_status: shipment.current_status,
@@ -623,6 +629,7 @@ export async function registerAndSyncTrackingMore(shipmentId: string): Promise<T
       return {
         success: true,
         skipped: createRes.skipped,
+        ...(createRes.skipped ? { reason: 'Import skipped by recent cooldown' } : {}),
         shipment_id: shipment.tracking_id,
         new_events: 0,
         current_status: shipment.current_status,

@@ -812,12 +812,17 @@ router.post('/shipments', async (req, res) => {
       }
     }
 
+    let trackingWarning: string | undefined;
     if (
       shipment &&
       shipment.official_tracking_id &&
       getTrackingMode(shipment.service) === 'trackingmore'
     ) {
       const syncResult = await registerAndSyncTrackingMore(shipment.id);
+      if (syncResult && (!syncResult.success || (syncResult.skipped && syncResult.reason))) {
+        trackingWarning = syncResult.reason || 'TrackingMore registration did not complete immediately.';
+        console.warn(`[Admin Create Shipment] TrackingMore warning for ${shipment.tracking_id}: ${trackingWarning}`);
+      }
       if (syncResult && syncResult.new_events > 0) {
         const refreshed = await prisma.shipment.findUnique({
           where: { id: shipment.id },
@@ -829,7 +834,11 @@ router.post('/shipments', async (req, res) => {
       }
     }
 
-    res.json({ success: true, data: shipment });
+    res.json({
+      success: true,
+      data: shipment,
+      ...(trackingWarning ? { tracking_warning: trackingWarning } : {}),
+    });
   } catch (error: any) {
     console.error(error);
     if (error.code === 'P2002' && Array.isArray(error.meta?.target) && error.meta.target.includes('official_tracking_id')) {
