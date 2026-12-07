@@ -1,7 +1,8 @@
 "use client";
 
 import { useState, useEffect, useCallback } from "react";
-import { BarChart3, RefreshCw } from "lucide-react";
+import Link from "next/link";
+import { AlertCircle, BarChart3, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { reportsService, ReportFilters } from "@/lib/reports-service";
 import { DateFilter } from "@/components/dashboard/date-filter";
@@ -53,6 +54,24 @@ export function ReportsClient() {
 
       {/* KPI Cards */}
       <KpiCards data={data} loading={loading} />
+
+      {(data?.shipments?.pendingProfitConfirmations ?? 0) > 0 && (
+        <div className="flex items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs sm:text-sm text-amber-900">
+          <div className="flex items-center gap-2 font-medium">
+            <AlertCircle className="h-4 w-4 text-amber-600 shrink-0" />
+            <span>
+              {data.shipments.pendingProfitConfirmations} cancelled/returned{' '}
+              {data.shipments.pendingProfitConfirmations === 1 ? 'shipment' : 'shipments'} awaiting profit confirmation
+            </span>
+          </div>
+          <Link
+            href="/admin/dashboard/shipments"
+            className="shrink-0 font-semibold text-amber-800 hover:text-amber-950 underline underline-offset-2"
+          >
+            Review shipments
+          </Link>
+        </div>
+      )}
     </div>
   );
 }

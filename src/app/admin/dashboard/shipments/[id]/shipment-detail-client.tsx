@@ -12,6 +12,7 @@ import {
   snoozeTrackingAlertKey,
 } from '@/lib/courier/tracking-alerts';
 import { TrackingAlertModal } from '@/components/admin/TrackingAlertModal';
+import { ProfitDecisionModal } from '@/components/admin/ProfitDecisionModal';
 import { SettingsService } from '@/lib/settings-service';
 
 import { useState, useEffect, useRef, useMemo } from 'react';
@@ -36,6 +37,46 @@ import {
   openWhatsAppShare,
 } from '@/lib/whatsapp-share';
 import { useConfirm } from "@/components/ui/confirm-modal";
+
+type PendingProfitAction =
+  | { kind: 'pending_review'; statusLabel: string; subtitle?: string }
+  | {
+      kind: 'add_status';
+      statusLabel: string;
+      subtitle?: string;
+      payload: { status: string; location: string; note: string; occurred_at: string };
+    }
+  | {
+      kind: 'edit_history';
+      statusLabel: string;
+      subtitle?: string;
+      historyId: string;
+      payload: { status: string; location: string; occurred_at: string; note: string };
+    }
+  | { kind: 'undo'; statusLabel: string; subtitle?: string }
+  | { kind: 'delete_history'; statusLabel: string; subtitle?: string; historyId: string; statusName: string };
+
+function toComparableTimestampMs(raw: string | Date | undefined | null): number {
+  if (!raw) return 0;
+  if (raw instanceof Date) return raw.getTime();
+  const s = String(raw).trim();
+  if (!s) return 0;
+  const hasOffset = /(?:[zZ]|[+-]\d{2}(?::?\d{2})?)$/.test(s);
+  const parsed = new Date(hasOffset ? s : `${s}+05:30`);
+  return isNaN(parsed.getTime()) ? new Date(s).getTime() || 0 : parsed.getTime();
+}
+
+function getSortedHistoryLatestStatus(
+  entries: Array<{ status?: string | null; occurred_at?: string | Date | null; created_at?: string | Date | null }>
+): string {
+  if (!entries || entries.length === 0) return 'Shipment Created';
+  const sorted = [...entries].sort((a, b) => {
+    const timeDiff = toComparableTimestampMs(b.occurred_at) - toComparableTimestampMs(a.occurred_at);
+    if (timeDiff !== 0) return timeDiff;
+    return toComparableTimestampMs(b.created_at) - toComparableTimestampMs(a.created_at);
+  });
+  return sorted[0]?.status || 'Shipment Created';
+}
 
 const STATUS_WORKFLOW = [
   'Shipment Created',
@@ -197,6 +238,12 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
   const [alertModalOpen, setAlertModalOpen] = useState(false);
   const hasAutoOpenedAlertRef = useRef(false);
 
+  // Profit confirmation dialog state (Returned / Cancelled)
+  const [pendingProfitAction, setPendingProfitAction] = useState<PendingProfitAction | null>(null);
+  const [profitDecisionBusy, setProfitDecisionBusy] = useState(false);
+  const [profitDecisionError, setProfitDecisionError] = useState<string | null>(null);
+  const dismissedPendingVersionRef = useRef<number | null>(null);
+
   // Edit Status modal state
   const [editingHistoryItem, setEditingHistoryItem] = useState<any | null>(null);
   const [editStatusForm, setEditStatusForm] = useState({
@@ -283,6 +330,32 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
       setAlertModalOpen(true);
     }
   }, [alertsReady, shipmentAlert, snoozedKeys]);
+
+  const currentModalProfit = useMemo(() => {
+    if (shipment.profit_decision === 'zero') return 0;
+    if (shipment.profit !== undefined && shipment.profit !== null) {
+      return Number(shipment.profit) || 0;
+    }
+    const received = parseFloat(String(formData.received_amount ?? shipment.received_amount ?? 0).replace(/,/g, '')) || 0;
+    const paid = parseFloat(String(formData.paid_amount ?? shipment.paid_amount ?? 0).replace(/,/g, '')) || 0;
+    const misc = parseFloat(String(formData.miscellaneous_charges ?? shipment.miscellaneous_charges ?? 0).replace(/,/g, '')) || 0;
+    return Math.round((received - paid - misc) * 100) / 100;
+  }, [formData.received_amount, formData.paid_amount, formData.miscellaneous_charges, shipment]);
+
+  useEffect(() => {
+    if (
+      shipment?.profit_decision === 'pending' &&
+      isCancelledOrReturnedStatus(shipment?.current_status) &&
+      !pendingProfitAction &&
+      dismissedPendingVersionRef.current !== shipment.version
+    ) {
+      setProfitDecisionError(null);
+      setPendingProfitAction({
+        kind: 'pending_review',
+        statusLabel: shipment.current_status,
+      });
+    }
+  }, [shipment?.id, shipment?.version, shipment?.profit_decision, shipment?.current_status, pendingProfitAction]);
 
   useEffect(() => {
     if (!isEditing || isDelivered || !hasEditedTrackingIdRef.current) return;
@@ -614,38 +687,31 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
     }
   };
 
-  const handleStatusUpdate = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!canSubmitStatusUpdate) {
-      setError('Please fill in status, location, update date, and update time.');
-      return;
-    }
-
+  const executeStatusUpdate = async (
+    submittedUpdate: { status: string; location: string; note: string; occurred_at: string },
+    profitDecision?: 'zero' | 'keep'
+  ) => {
     setError('');
     setSuccess('');
     setLoading(true);
 
-    const submittedUpdate = { ...statusUpdate };
-
     try {
       const res = await shipmentService.updateStatus(shipmentId, {
         ...submittedUpdate,
-        version: shipment.version // OCC
+        version: shipment.version,
+        ...(profitDecision ? { profit_decision: profitDecision } : {}),
       });
-      
+
       const resData = res as any;
-      const isNewCancelledOrReturned = isCancelledOrReturnedStatus(submittedUpdate.status);
       const newShipment = {
         ...resData.shipment,
-        profit: isNewCancelledOrReturned ? 0 : resData.shipment.profit,
         history: [resData.history, ...(shipment.history || [])]
       };
       setShipment(newShipment);
       setFormData((prev: any) => ({ ...prev, ...newShipment }));
       setSuccess('Status updated successfully. You can now share this update with the sender or receiver.');
       notifyShipmentsChanged();
-      
-      // Reset status input with next status and current date/time
+
       const nextUpdate = getNextStatusUpdate(resData.shipment.current_status);
       setStatusUpdate({
         status: nextUpdate.status,
@@ -655,36 +721,46 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
       });
     } catch (err: unknown) {
       setError((err as Error).message || 'Failed to update status');
+      throw err;
     } finally {
       setLoading(false);
     }
   };
 
-  const handleUndoStatus = async () => {
-    if (!shipment.history || shipment.history.length <= 1) {
-      setError('Cannot undo the initial shipment creation status.');
+  const handleStatusUpdate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canSubmitStatusUpdate) {
+      setError('Please fill in status, location, update date, and update time.');
       return;
     }
 
-    const latest = shipment.history[0];
-    const previous = shipment.history[1];
-    const confirmMessage = `Are you sure you want to undo the status update "${latest.status}"? The shipment status will revert to "${previous.status}".`;
-    
-    if (!(await confirm({
-      title: 'Undo Status Update',
-      message: confirmMessage,
-      confirmText: 'Undo Update',
-      cancelText: 'Cancel'
-    }))) {
+    const submittedUpdate = { ...statusUpdate };
+    const simulatedLatestStatus = getSortedHistoryLatestStatus([
+      ...(shipment.history || []),
+      { status: submittedUpdate.status, occurred_at: submittedUpdate.occurred_at, created_at: new Date() },
+    ]);
+    const isAlreadyDecided = shipment.profit_decision === 'zero' || shipment.profit_decision === 'keep';
+
+    if (isCancelledOrReturnedStatus(simulatedLatestStatus) && !isAlreadyDecided) {
+      setProfitDecisionError(null);
+      setPendingProfitAction({
+        kind: 'add_status',
+        statusLabel: simulatedLatestStatus,
+        payload: submittedUpdate,
+      });
       return;
     }
 
+    await executeStatusUpdate(submittedUpdate).catch(() => {});
+  };
+
+  const executeUndoStatus = async (profitDecision?: 'zero' | 'keep') => {
     setError('');
     setSuccess('');
     setLoading(true);
 
     try {
-      const res = await shipmentService.undoStatus(shipmentId) as any;
+      const res = await shipmentService.undoStatus(shipmentId, profitDecision) as any;
       const updatedShipment = res.data || res;
       setShipment(updatedShipment);
       setFormData((prev: any) => ({
@@ -705,32 +781,58 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
       });
     } catch (err: unknown) {
       setError((err as Error).message || 'Failed to undo status update');
+      throw err;
     } finally {
       setLoading(false);
     }
   };
 
-  const handleDeleteStatus = async (historyId: string, statusName: string) => {
+  const handleUndoStatus = async () => {
     if (!shipment.history || shipment.history.length <= 1) {
-      setError('Cannot delete the initial shipment creation status.');
+      setError('Cannot undo the initial shipment creation status.');
       return;
     }
 
+    const latest = shipment.history[0];
+    const previous = shipment.history[1];
+    const remainingLatestStatus = previous?.status || 'Shipment Created';
+    const isAlreadyDecided = shipment.profit_decision === 'zero' || shipment.profit_decision === 'keep';
+
+    if (isCancelledOrReturnedStatus(remainingLatestStatus) && !isAlreadyDecided) {
+      setProfitDecisionError(null);
+      setPendingProfitAction({
+        kind: 'undo',
+        statusLabel: remainingLatestStatus,
+        subtitle: `Undoing "${latest.status}" will revert this shipment to "${remainingLatestStatus}". Confirm whether to set profit to ₹0 or keep the current profit.`,
+      });
+      return;
+    }
+
+    const confirmMessage = `Are you sure you want to undo the status update "${latest.status}"? The shipment status will revert to "${previous.status}".`;
+    
     if (!(await confirm({
-      title: 'Delete Status Entry',
-      message: `Are you sure you want to delete the status entry "${statusName}" from the timeline?`,
-      confirmText: 'Delete Entry',
+      title: 'Undo Status Update',
+      message: confirmMessage,
+      confirmText: 'Undo Update',
       cancelText: 'Cancel'
     }))) {
       return;
     }
 
+    await executeUndoStatus().catch(() => {});
+  };
+
+  const executeDeleteStatus = async (
+    historyId: string,
+    statusName: string,
+    profitDecision?: 'zero' | 'keep'
+  ) => {
     setError('');
     setSuccess('');
     setLoading(true);
 
     try {
-      const res = await shipmentService.deleteStatusHistory(shipmentId, historyId) as any;
+      const res = await shipmentService.deleteStatusHistory(shipmentId, historyId, profitDecision) as any;
       const updatedShipment = res.data || res;
       setShipment(updatedShipment);
       setFormData((prev: any) => ({
@@ -751,9 +853,44 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
       });
     } catch (err: unknown) {
       setError((err as Error).message || 'Failed to delete status entry');
+      throw err;
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleDeleteStatus = async (historyId: string, statusName: string) => {
+    if (!shipment.history || shipment.history.length <= 1) {
+      setError('Cannot delete the initial shipment creation status.');
+      return;
+    }
+
+    const remainingHistory = (shipment.history || []).filter((evt: any) => evt.id !== historyId);
+    const remainingLatestStatus = getSortedHistoryLatestStatus(remainingHistory);
+    const isAlreadyDecided = shipment.profit_decision === 'zero' || shipment.profit_decision === 'keep';
+
+    if (isCancelledOrReturnedStatus(remainingLatestStatus) && !isAlreadyDecided) {
+      setProfitDecisionError(null);
+      setPendingProfitAction({
+        kind: 'delete_history',
+        historyId,
+        statusName,
+        statusLabel: remainingLatestStatus,
+        subtitle: `Deleting "${statusName}" leaves this shipment at "${remainingLatestStatus}". Confirm whether to set profit to ₹0 or keep the current profit.`,
+      });
+      return;
+    }
+
+    if (!(await confirm({
+      title: 'Delete Status Entry',
+      message: `Are you sure you want to delete the status entry "${statusName}" from the timeline?`,
+      confirmText: 'Delete Entry',
+      cancelText: 'Cancel'
+    }))) {
+      return;
+    }
+
+    await executeDeleteStatus(historyId, statusName).catch(() => {});
   };
 
   const handleStartEditStatus = (event: any) => {
@@ -769,27 +906,20 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
     setEditingHistoryItem(event);
   };
 
-  const handleSaveEditStatus = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editingHistoryItem) return;
-
-    if (!editStatusForm.status?.trim() || !editStatusForm.location?.trim() || !editStatusForm.date || !editStatusForm.time) {
-      setError('Please fill in status, location, date, and time.');
-      return;
-    }
-
+  const executeSaveEditStatus = async (
+    historyId: string,
+    payload: { status: string; location: string; occurred_at: string; note: string },
+    profitDecision?: 'zero' | 'keep'
+  ) => {
     setError('');
     setSuccess('');
     setEditLoading(true);
 
     try {
-      const occurred_at = `${editStatusForm.date}T${editStatusForm.time}:00`;
-      const res = await shipmentService.editStatus(shipmentId, editingHistoryItem.id, {
-        status: editStatusForm.status,
-        location: editStatusForm.location,
-        occurred_at,
-        note: editStatusForm.note,
-        version: shipment.version
+      const res = await shipmentService.editStatus(shipmentId, historyId, {
+        ...payload,
+        version: shipment.version,
+        ...(profitDecision ? { profit_decision: profitDecision } : {}),
       }) as any;
 
       const updatedShipment = res.data || res;
@@ -813,9 +943,122 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
       });
     } catch (err: unknown) {
       setError((err as Error).message || 'Failed to edit status');
+      throw err;
     } finally {
       setEditLoading(false);
     }
+  };
+
+  const handleSaveEditStatus = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingHistoryItem) return;
+
+    if (!editStatusForm.status?.trim() || !editStatusForm.location?.trim() || !editStatusForm.date || !editStatusForm.time) {
+      setError('Please fill in status, location, date, and time.');
+      return;
+    }
+
+    const occurred_at = `${editStatusForm.date}T${editStatusForm.time}:00`;
+    const payload = {
+      status: editStatusForm.status,
+      location: editStatusForm.location,
+      occurred_at,
+      note: editStatusForm.note,
+    };
+
+    const simulatedHistory = (shipment.history || []).map((evt: any) =>
+      evt.id === editingHistoryItem.id
+        ? { ...evt, status: payload.status, occurred_at: payload.occurred_at }
+        : evt
+    );
+    const simulatedLatestStatus = getSortedHistoryLatestStatus(simulatedHistory);
+    const isAlreadyDecided = shipment.profit_decision === 'zero' || shipment.profit_decision === 'keep';
+
+    if (isCancelledOrReturnedStatus(simulatedLatestStatus) && !isAlreadyDecided) {
+      setProfitDecisionError(null);
+      setPendingProfitAction({
+        kind: 'edit_history',
+        historyId: editingHistoryItem.id,
+        statusLabel: simulatedLatestStatus,
+        payload,
+      });
+      return;
+    }
+
+    await executeSaveEditStatus(editingHistoryItem.id, payload).catch(() => {});
+  };
+
+  const handleConfirmProfitDecision = async (decision: 'zero' | 'keep') => {
+    if (!pendingProfitAction || profitDecisionBusy) return;
+    setProfitDecisionBusy(true);
+    setProfitDecisionError(null);
+
+    try {
+      if (pendingProfitAction.kind === 'pending_review') {
+        const res = await shipmentService.decideProfit(shipmentId, decision, shipment.version) as any;
+        const updatedShipment = res.data || res;
+        setShipment(updatedShipment);
+        setFormData((prev: any) => ({
+          ...prev,
+          ...updatedShipment,
+          estimated_delivery: updatedShipment.estimated_delivery ? toBusinessDateInput(updatedShipment.estimated_delivery) : prev.estimated_delivery,
+          booked_time: updatedShipment.booked_date ? toBusinessTimeInput(updatedShipment.booked_date) : prev.booked_time,
+        }));
+        setSuccess(
+          decision === 'zero'
+            ? 'Profit confirmed and set to ₹0.'
+            : `Profit confirmed and kept at ${formatCurrency(updatedShipment.profit || 0)}.`
+        );
+        notifyShipmentsChanged();
+      } else if (pendingProfitAction.kind === 'add_status') {
+        await executeStatusUpdate(pendingProfitAction.payload, decision);
+      } else if (pendingProfitAction.kind === 'edit_history') {
+        await executeSaveEditStatus(pendingProfitAction.historyId, pendingProfitAction.payload, decision);
+      } else if (pendingProfitAction.kind === 'undo') {
+        await executeUndoStatus(decision);
+      } else if (pendingProfitAction.kind === 'delete_history') {
+        await executeDeleteStatus(pendingProfitAction.historyId, pendingProfitAction.statusName, decision);
+      }
+      setPendingProfitAction(null);
+    } catch (err: unknown) {
+      setProfitDecisionError((err as Error).message || 'Failed to save profit decision');
+    } finally {
+      setProfitDecisionBusy(false);
+    }
+  };
+
+  const handleEditStatusFromProfitModal = () => {
+    const action = pendingProfitAction;
+    if (action?.kind === 'pending_review') {
+      dismissedPendingVersionRef.current = shipment.version ?? null;
+    }
+    setPendingProfitAction(null);
+    setProfitDecisionError(null);
+
+    if (action?.kind === 'edit_history') {
+      return;
+    }
+
+    if (
+      (action?.kind === 'pending_review' || action?.kind === 'undo' || action?.kind === 'delete_history') &&
+      shipment.history &&
+      shipment.history.length > 0
+    ) {
+      handleStartEditStatus(shipment.history[0]);
+      return;
+    }
+
+    setTimeout(() => {
+      updateStatusRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 100);
+  };
+
+  const handleCancelProfitModal = () => {
+    if (pendingProfitAction?.kind === 'pending_review') {
+      dismissedPendingVersionRef.current = shipment.version ?? null;
+    }
+    setPendingProfitAction(null);
+    setProfitDecisionError(null);
   };
 
   const handleCustomerUpdateSave = async () => {
@@ -1063,6 +1306,23 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2 sm:gap-3 w-full sm:w-auto mt-2 sm:mt-0">
+          {shipment.profit_decision === 'pending' && isCancelledOrReturnedStatus(shipment.current_status) && (
+            <button
+              type="button"
+              onClick={() => {
+                setProfitDecisionError(null);
+                setPendingProfitAction({
+                  kind: 'pending_review',
+                  statusLabel: shipment.current_status,
+                });
+              }}
+              className="flex items-center gap-1.5 rounded-xl bg-amber-100 px-3.5 py-2 text-sm font-semibold text-amber-900 border border-amber-300 hover:bg-amber-200 transition-colors cursor-pointer"
+              title="Confirm profit for Cancelled or Returned shipment"
+            >
+              <AlertTriangle className="w-4 h-4 text-amber-700" />
+              <span>Profit needs confirmation</span>
+            </button>
+          )}
           {shipmentAlert && (
             <button
               type="button"
@@ -1587,7 +1847,7 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
                    <span className="font-semibold text-gray-700">Profit</span>
                    <span className="text-2xl font-bold text-gray-900">
                      {formatCurrency(
-                       isCancelledOrReturnedStatus(formData.current_status || shipment.current_status)
+                       shipment.profit_decision === 'zero'
                          ? 0
                          : (isEditing || isEditingFinancials)
                            ? Math.round((
@@ -2027,6 +2287,19 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
           clearSnoozedTrackingAlerts();
           setSnoozedKeys(new Set());
         }}
+      />
+      <ProfitDecisionModal
+        open={Boolean(pendingProfitAction)}
+        trackingId={shipment.tracking_id}
+        statusLabel={pendingProfitAction?.statusLabel || shipment.current_status || 'Cancelled/Returned'}
+        currentProfit={currentModalProfit}
+        busy={profitDecisionBusy}
+        errorMessage={profitDecisionError}
+        subtitle={pendingProfitAction?.subtitle}
+        onChooseZero={() => handleConfirmProfitDecision('zero')}
+        onChooseKeep={() => handleConfirmProfitDecision('keep')}
+        onEditStatus={handleEditStatusFromProfitModal}
+        onCancel={handleCancelProfitModal}
       />
     </div>
   );

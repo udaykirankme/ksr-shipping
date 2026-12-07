@@ -14,6 +14,7 @@ export const SHIPMENT_LIST_SELECT = {
   current_status: true,
   booked_date: true,
   profit: true,
+  profit_decision: true,
   is_active: true,
   created_at: true,
 } satisfies Prisma.ShipmentSelect;

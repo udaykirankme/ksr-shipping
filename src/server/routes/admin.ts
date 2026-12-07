@@ -37,6 +37,65 @@ function safeRevalidateShipments() {
   }
 }
 
+type ProfitDecision = 'zero' | 'keep';
+
+class ProfitConfirmationRequiredError extends Error {
+  constructor(message = 'Profit confirmation is required when marking a shipment Returned or Cancelled.') {
+    super(message);
+    this.name = 'ProfitConfirmationRequiredError';
+  }
+}
+
+function parseExplicitProfitDecision(raw: unknown): {
+  valid: boolean;
+  decision?: ProfitDecision;
+} {
+  if (raw === undefined || raw === null || raw === '') {
+    return { valid: true, decision: undefined };
+  }
+  if (raw === 'zero' || raw === 'keep') {
+    return { valid: true, decision: raw };
+  }
+  return { valid: false };
+}
+
+function resolveManualStatusProfitUpdate(
+  shipment: {
+    received_amount?: number | null;
+    paid_amount?: number | null;
+    miscellaneous_charges?: number | null;
+    profit_decision?: string | null;
+  },
+  resultingStatus: string,
+  explicitDecision?: ProfitDecision
+): { profit: number; profit_decision: string | null } {
+  const received = Number(shipment.received_amount) || 0;
+  const paid = Number(shipment.paid_amount) || 0;
+  const misc = Number(shipment.miscellaneous_charges) || 0;
+  const normalProfit = Math.round((received - paid - misc) * 100) / 100;
+
+  if (!isCancelledOrReturnedStatus(resultingStatus)) {
+    return {
+      profit: normalProfit,
+      profit_decision: null,
+    };
+  }
+
+  const existingDecision = shipment.profit_decision;
+  const isAlreadyDecided = existingDecision === 'zero' || existingDecision === 'keep';
+  const resolvedDecision: ProfitDecision | undefined =
+    explicitDecision ?? (isAlreadyDecided ? existingDecision : undefined);
+
+  if (!resolvedDecision) {
+    throw new ProfitConfirmationRequiredError();
+  }
+
+  return {
+    profit: resolvedDecision === 'zero' ? 0 : normalProfit,
+    profit_decision: resolvedDecision,
+  };
+}
+
 
 const router = Router();
 
@@ -220,9 +279,8 @@ router.patch('/shipments/:id/financials', async (req, res) => {
     const paid = parseAmount(paid_amount, Number(current.paid_amount) || 0);
     const misc = parseAmount(miscellaneous_charges, Number((current as any).miscellaneous_charges) || 0);
 
-    const effectiveStatus = (current.current_status || '') as string;
-    const isCancelledOrReturned = isCancelledOrReturnedStatus(effectiveStatus);
-    const profit = isCancelledOrReturned ? 0 : Math.round((received - paid - misc) * 100) / 100;
+    const normalProfit = Math.round((received - paid - misc) * 100) / 100;
+    const profit = current.profit_decision === 'zero' ? 0 : normalProfit;
 
     const updated = await prisma.shipment.update({
       where: { id: req.params.id, version },
@@ -243,6 +301,7 @@ router.patch('/shipments/:id/financials', async (req, res) => {
       }
     });
 
+    safeRevalidateShipments();
     res.json({ success: true, data: updated });
   } catch (err: any) {
     if (err.code === 'P2025') {
@@ -250,6 +309,60 @@ router.patch('/shipments/:id/financials', async (req, res) => {
     }
     console.error('[Financials Update Error]', err);
     res.status(500).json({ success: false, message: 'Failed to update financials' });
+  }
+});
+
+router.patch('/shipments/:id/profit-decision', async (req, res) => {
+  try {
+    const parsed = parseExplicitProfitDecision(req.body?.profit_decision);
+    if (!parsed.valid || !parsed.decision) {
+      return res.status(400).json({ success: false, message: 'profit_decision must be "zero" or "keep".' });
+    }
+
+    const current = await prisma.shipment.findUnique({ where: { id: req.params.id } });
+    if (!current) {
+      return res.status(404).json({ success: false, message: 'Not found' });
+    }
+
+    if (req.body?.version !== undefined && current.version !== req.body.version) {
+      return res.status(409).json({ success: false, message: 'Conflict: This record has been updated by another user. Please refresh.' });
+    }
+
+    if (!isCancelledOrReturnedStatus(current.current_status)) {
+      return res.status(400).json({ success: false, message: 'Profit confirmation only applies to Cancelled or Returned shipments.' });
+    }
+
+    const received = Number(current.received_amount) || 0;
+    const paid = Number(current.paid_amount) || 0;
+    const misc = Number(current.miscellaneous_charges) || 0;
+    const normalProfit = Math.round((received - paid - misc) * 100) / 100;
+    const nextProfit = parsed.decision === 'zero' ? 0 : normalProfit;
+
+    const updated = await prisma.shipment.update({
+      where: {
+        id: req.params.id,
+        ...(req.body?.version !== undefined ? { version: req.body.version } : {}),
+      },
+      data: {
+        profit: nextProfit,
+        profit_decision: parsed.decision,
+        version: { increment: 1 },
+      },
+      include: {
+        history: {
+          orderBy: [{ occurred_at: 'desc' }, { created_at: 'desc' }],
+        },
+      },
+    });
+
+    safeRevalidateShipments();
+    res.json({ success: true, data: updated });
+  } catch (err: any) {
+    if (err.code === 'P2025') {
+      return res.status(409).json({ success: false, message: 'Conflict: This record has been updated by another user. Please refresh.' });
+    }
+    console.error('[Profit Decision Update Error]', err);
+    res.status(500).json({ success: false, message: 'Failed to save profit decision' });
   }
 });
 
@@ -673,7 +786,9 @@ router.post('/shipments', async (req, res) => {
     data.received_amount = Number(data.received_amount) || 0;
     data.miscellaneous_charges = Number(data.miscellaneous_charges) || 0;
     const isInitialCancelledOrReturned = isCancelledOrReturnedStatus(data.current_status || 'Shipment Created');
-    data.profit = isInitialCancelledOrReturned ? 0 : (data.received_amount - data.paid_amount - data.miscellaneous_charges);
+    const normalInitialProfit = data.received_amount - data.paid_amount - data.miscellaneous_charges;
+    data.profit_decision = isInitialCancelledOrReturned ? 'zero' : null;
+    data.profit = isInitialCancelledOrReturned ? 0 : normalInitialProfit;
 
     if (source_quote_id) {
       const quote = await prisma.quotationRequest.findUnique({ where: { id: source_quote_id } });
@@ -896,6 +1011,11 @@ router.put('/shipments/:id', async (req, res) => {
       return res.status(409).json({ success: false, message: 'Conflict: This record has been updated by another user. Please refresh.'  });
     }
 
+    const parsedDecision = parseExplicitProfitDecision(updateData.profit_decision);
+    if (!parsedDecision.valid) {
+      return res.status(400).json({ success: false, message: 'profit_decision must be "zero" or "keep".' });
+    }
+
     const effectiveStatus = (updateData.current_status || current.current_status || '') as string;
     const paid = Number(updateData.paid_amount ?? current.paid_amount) || 0;
     const received = Number(updateData.received_amount ?? current.received_amount) || 0;
@@ -903,7 +1023,35 @@ router.put('/shipments/:id', async (req, res) => {
     if (updateData.miscellaneous_charges !== undefined || (current as any).miscellaneous_charges !== undefined) {
       updateData.miscellaneous_charges = misc;
     }
-    updateData.profit = isCancelledOrReturnedStatus(effectiveStatus) ? 0 : Math.round((received - paid - misc) * 100) / 100;
+
+    const normalProfit = Math.round((received - paid - misc) * 100) / 100;
+    if (isCancelledOrReturnedStatus(effectiveStatus)) {
+      const statusChangedIntoCancelledOrReturned =
+        Boolean(updateData.current_status) && isCancelledOrReturnedStatus(updateData.current_status as string);
+      if (statusChangedIntoCancelledOrReturned) {
+        const { profit, profit_decision } = resolveManualStatusProfitUpdate(
+          {
+            received_amount: received,
+            paid_amount: paid,
+            miscellaneous_charges: misc,
+            profit_decision: current.profit_decision,
+          },
+          effectiveStatus,
+          parsedDecision.decision
+        );
+        updateData.profit = profit;
+        updateData.profit_decision = profit_decision;
+      } else {
+        const resolvedDecision = parsedDecision.decision ?? current.profit_decision;
+        if (parsedDecision.decision) {
+          updateData.profit_decision = parsedDecision.decision;
+        }
+        updateData.profit = resolvedDecision === 'zero' ? 0 : normalProfit;
+      }
+    } else {
+      updateData.profit = normalProfit;
+      updateData.profit_decision = null;
+    }
 
     if (updateData.estimated_delivery) {
       const parsedEdd = parseCalendarDate(updateData.estimated_delivery as string);
@@ -988,6 +1136,13 @@ router.put('/shipments/:id', async (req, res) => {
 
     res.json({ success: true, data: shipment });
   } catch (error: any) {
+    if (error instanceof ProfitConfirmationRequiredError) {
+      return res.status(409).json({
+        success: false,
+        code: 'PROFIT_CONFIRMATION_REQUIRED',
+        message: error.message,
+      });
+    }
     if (error.code === 'P2025') return res.status(409).json({ success: false, message: 'Conflict: This record has been updated by another user. Please refresh.'  });
     if (error.code === 'P2002' && error.meta?.target?.includes('official_tracking_id')) {
        return res.status(400).json({ success: false, message: 'Official tracking number must be unique'  });
@@ -1000,6 +1155,10 @@ router.put('/shipments/:id', async (req, res) => {
 router.patch('/shipments/:id/status', async (req, res) => {
   try {
     const { status, location, occurred_at, note, version } = req.body;
+    const parsedDecision = parseExplicitProfitDecision(req.body?.profit_decision);
+    if (!parsedDecision.valid) {
+      return res.status(400).json({ success: false, message: 'profit_decision must be "zero" or "keep".' });
+    }
     
     if (version === undefined) {
       return res.status(400).json({ success: false, message: 'Version is required'  });
@@ -1038,13 +1197,8 @@ router.patch('/shipments/:id/status', async (req, res) => {
       const newStatus = latestHistory?.status || 'Shipment Created';
       const newLocation = latestHistory?.location ?? null;
       const isDelivered = newStatus === 'Delivered';
-      const isCancelledOrReturned = isCancelledOrReturnedStatus(newStatus);
-      const received = Number(current.received_amount) || 0;
-      const paid = Number(current.paid_amount) || 0;
-      const misc = Number((current as any).miscellaneous_charges) || 0;
-      const computedProfit = isCancelledOrReturned
-        ? 0
-        : Math.round((received - paid - misc) * 100) / 100;
+      const { profit: computedProfit, profit_decision: nextProfitDecision } =
+        resolveManualStatusProfitUpdate(current, newStatus, parsedDecision.decision);
 
       const updatedShipment = await tx.shipment.update({
         where: { id: req.params.id, version },
@@ -1053,6 +1207,7 @@ router.patch('/shipments/:id/status', async (req, res) => {
           current_location: newLocation,
           delivered_at: isDelivered ? latestHistory?.occurred_at : null,
           profit: computedProfit,
+          profit_decision: nextProfitDecision,
           version: { increment: 1 }
         }
       });
@@ -1063,6 +1218,13 @@ router.patch('/shipments/:id/status', async (req, res) => {
     safeRevalidateShipments();
     res.json({ success: true, data: { shipment, history } });
   } catch (error: any) {
+    if (error instanceof ProfitConfirmationRequiredError) {
+      return res.status(409).json({
+        success: false,
+        code: 'PROFIT_CONFIRMATION_REQUIRED',
+        message: error.message,
+      });
+    }
     if (error.code === 'P2025') return res.status(409).json({ success: false, message: 'Conflict: This record has been updated. Please refresh.'  });
     console.error(error);
     res.status(500).json({ success: false, message: 'Internal error'  });
@@ -1072,6 +1234,10 @@ router.patch('/shipments/:id/status', async (req, res) => {
 router.patch('/shipments/:id/status/:historyId', async (req, res) => {
   try {
     const { status, location, occurred_at, note } = req.body;
+    const parsedDecision = parseExplicitProfitDecision(req.body?.profit_decision);
+    if (!parsedDecision.valid) {
+      return res.status(400).json({ success: false, message: 'profit_decision must be "zero" or "keep".' });
+    }
     
     if (!status?.trim()) {
       return res.status(400).json({ success: false, message: 'Status is required' });
@@ -1108,10 +1274,8 @@ router.patch('/shipments/:id/status/:historyId', async (req, res) => {
       const newStatus = latestHistory?.status || 'Shipment Created';
       const newLocation = latestHistory?.location || null;
       const isDelivered = newStatus === 'Delivered';
-      const isCancelledOrReturned = isCancelledOrReturnedStatus(newStatus);
-      const computedProfit = isCancelledOrReturned
-        ? 0
-        : Math.round(((Number(current.received_amount) || 0) - (Number(current.paid_amount) || 0) - (Number((current as any).miscellaneous_charges) || 0)) * 100) / 100;
+      const { profit: computedProfit, profit_decision: nextProfitDecision } =
+        resolveManualStatusProfitUpdate(current, newStatus, parsedDecision.decision);
 
       return tx.shipment.update({
         where: { id: req.params.id },
@@ -1120,6 +1284,7 @@ router.patch('/shipments/:id/status/:historyId', async (req, res) => {
           current_location: newLocation,
           delivered_at: isDelivered ? latestHistory?.occurred_at : null,
           profit: computedProfit,
+          profit_decision: nextProfitDecision,
           version: { increment: 1 }
         },
         include: {
@@ -1131,10 +1296,15 @@ router.patch('/shipments/:id/status/:historyId', async (req, res) => {
     });
 
     safeRevalidateShipments();
-    safeRevalidateShipments();
-    safeRevalidateShipments();
     res.json({ success: true, data: updatedShipment });
   } catch (error: any) {
+    if (error instanceof ProfitConfirmationRequiredError) {
+      return res.status(409).json({
+        success: false,
+        code: 'PROFIT_CONFIRMATION_REQUIRED',
+        message: error.message,
+      });
+    }
     console.error('Error editing status:', error);
     res.status(500).json({ success: false, message: error.message || 'Internal error' });
   }
@@ -1142,6 +1312,11 @@ router.patch('/shipments/:id/status/:historyId', async (req, res) => {
 
 router.post('/shipments/:id/status/undo', async (req, res) => {
   try {
+    const parsedDecision = parseExplicitProfitDecision(req.body?.profit_decision);
+    if (!parsedDecision.valid) {
+      return res.status(400).json({ success: false, message: 'profit_decision must be "zero" or "keep".' });
+    }
+
     const current = await prisma.shipment.findUnique({
       where: { id: req.params.id },
       include: {
@@ -1171,10 +1346,8 @@ router.post('/shipments/:id/status/undo', async (req, res) => {
       const newStatus = newLatest?.status || 'Shipment Created';
       const newLocation = newLatest?.location || null;
       const isDelivered = newStatus === 'Delivered';
-      const isCancelledOrReturned = isCancelledOrReturnedStatus(newStatus);
-      const computedProfit = isCancelledOrReturned
-        ? 0
-        : Math.round(((Number(current.received_amount) || 0) - (Number(current.paid_amount) || 0) - (Number((current as any).miscellaneous_charges) || 0)) * 100) / 100;
+      const { profit: computedProfit, profit_decision: nextProfitDecision } =
+        resolveManualStatusProfitUpdate(current, newStatus, parsedDecision.decision);
 
       return tx.shipment.update({
         where: { id: req.params.id },
@@ -1183,6 +1356,7 @@ router.post('/shipments/:id/status/undo', async (req, res) => {
           current_location: newLocation,
           delivered_at: isDelivered ? newLatest?.occurred_at : null,
           profit: computedProfit,
+          profit_decision: nextProfitDecision,
           version: { increment: 1 }
         },
         include: {
@@ -1193,8 +1367,16 @@ router.post('/shipments/:id/status/undo', async (req, res) => {
       });
     });
 
+    safeRevalidateShipments();
     res.json({ success: true, data: updatedShipment });
   } catch (error: any) {
+    if (error instanceof ProfitConfirmationRequiredError) {
+      return res.status(409).json({
+        success: false,
+        code: 'PROFIT_CONFIRMATION_REQUIRED',
+        message: error.message,
+      });
+    }
     console.error('Error undoing status:', error);
     res.status(500).json({ success: false, message: error.message || 'Internal error' });
   }
@@ -1202,6 +1384,13 @@ router.post('/shipments/:id/status/undo', async (req, res) => {
 
 router.delete('/shipments/:id/status/:historyId', async (req, res) => {
   try {
+    const parsedDecision = parseExplicitProfitDecision(
+      req.body?.profit_decision ?? req.query?.profit_decision
+    );
+    if (!parsedDecision.valid) {
+      return res.status(400).json({ success: false, message: 'profit_decision must be "zero" or "keep".' });
+    }
+
     const current = await prisma.shipment.findUnique({
       where: { id: req.params.id },
       include: {
@@ -1232,10 +1421,8 @@ router.delete('/shipments/:id/status/:historyId', async (req, res) => {
       const newStatus = newLatest?.status || 'Shipment Created';
       const newLocation = newLatest?.location || null;
       const isDelivered = newStatus === 'Delivered';
-      const isCancelledOrReturned = isCancelledOrReturnedStatus(newStatus);
-      const computedProfit = isCancelledOrReturned
-        ? 0
-        : Math.round(((Number(current.received_amount) || 0) - (Number(current.paid_amount) || 0) - (Number((current as any).miscellaneous_charges) || 0)) * 100) / 100;
+      const { profit: computedProfit, profit_decision: nextProfitDecision } =
+        resolveManualStatusProfitUpdate(current, newStatus, parsedDecision.decision);
 
       return tx.shipment.update({
         where: { id: req.params.id },
@@ -1244,6 +1431,7 @@ router.delete('/shipments/:id/status/:historyId', async (req, res) => {
           current_location: newLocation,
           delivered_at: isDelivered ? newLatest?.occurred_at : null,
           profit: computedProfit,
+          profit_decision: nextProfitDecision,
           version: { increment: 1 }
         },
         include: {
@@ -1254,8 +1442,16 @@ router.delete('/shipments/:id/status/:historyId', async (req, res) => {
       });
     });
 
+    safeRevalidateShipments();
     res.json({ success: true, data: updatedShipment });
   } catch (error: any) {
+    if (error instanceof ProfitConfirmationRequiredError) {
+      return res.status(409).json({
+        success: false,
+        code: 'PROFIT_CONFIRMATION_REQUIRED',
+        message: error.message,
+      });
+    }
     console.error('Error deleting status history:', error);
     res.status(500).json({ success: false, message: error.message || 'Internal error' });
   }
@@ -2296,6 +2492,7 @@ router.get('/reports/analytics', async (req, res) => {
       shipmentCourierGroup,
       shipmentServiceGroup,
       shipmentTypeGroup,
+      pendingProfitConfirmations,
       totalQuotes,
       totalContacts,
       contactsByStatus,
@@ -2314,6 +2511,7 @@ router.get('/reports/analytics', async (req, res) => {
       prisma.shipment.groupBy({ by: ['courier'], _count: { _all: true }, where: shipmentWhere }),
       prisma.shipment.groupBy({ by: ['service'], _count: { _all: true }, where: shipmentWhere }),
       prisma.shipment.groupBy({ by: ['tracking_type'], _count: { _all: true }, where: shipmentWhere }),
+      prisma.shipment.count({ where: { ...shipmentWhere, is_active: true, profit_decision: 'pending' } }),
       // 2. Quote Analytics
       prisma.quotationRequest.count({ where: standardWhere }),
       // 3. Contact Analytics
@@ -2328,7 +2526,6 @@ router.get('/reports/analytics', async (req, res) => {
 
     const totalRevenue = shipmentsWithProfit.reduce((acc: number, s: { received_amount: number | null; profit: number | null; current_status?: string | null; }) => acc + (s.received_amount || 0), 0);
     const totalProfit = shipmentsWithProfit.reduce((acc: number, s: { received_amount: number | null; profit: number | null; current_status?: string | null; }) => {
-      if (isCancelledOrReturnedStatus(s.current_status)) return acc;
       return acc + (s.profit || 0);
     }, 0);
     
@@ -2338,9 +2535,7 @@ router.get('/reports/analytics', async (req, res) => {
       const dateStr = s.booked_date ? s.booked_date.toISOString().split('T')[0] : 'Unknown';
       if (!revenueByDate[dateStr]) revenueByDate[dateStr] = { revenue: 0, profit: 0 };
       revenueByDate[dateStr].revenue += (s.received_amount || 0);
-      if (!isCancelledOrReturnedStatus(s.current_status)) {
-        revenueByDate[dateStr].profit += (s.profit || 0);
-      }
+      revenueByDate[dateStr].profit += (s.profit || 0);
     });
     
     const revenueTimeSeries = Object.entries(revenueByDate).map(([date, data]) => ({
@@ -2366,6 +2561,7 @@ router.get('/reports/analytics', async (req, res) => {
         total: totalShipments,
         revenue: totalRevenue,
         profit: totalProfit,
+        pendingProfitConfirmations,
         statusDistribution: shipmentStatusGroup.map((g: { current_status: string; _count: { _all: number; } }) => ({ name: g.current_status, value: g._count._all })),
         courierDistribution: shipmentCourierGroup.map((g: { courier: string | null; _count: { _all: number; } }) => ({ name: g.courier || 'Unknown', value: g._count._all })),
         serviceDistribution: shipmentServiceGroup.map((g: { service: string | null; _count: { _all: number; } }) => ({ name: g.service || 'Unknown', value: g._count._all })),

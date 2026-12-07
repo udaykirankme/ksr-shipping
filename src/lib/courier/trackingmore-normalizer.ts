@@ -2,33 +2,6 @@ import { parseCalendarDate } from '@/lib/datetime';
 import { KSRTrackingStatus } from './types';
 import type { TrackingMoreV5Event, TrackingMoreV5Package } from '@/server/services/trackingmore';
 
-const INDIAN_DOMESTIC_CARRIER_CODES = new Set([
-  'dtdc',
-  'dtdc-plus',
-  'bluedart',
-  'delhivery',
-  'xpressbees',
-  'ecom-express',
-  'shadowfax',
-  'ekart',
-  'gati',
-  'safexpress',
-  'professional-couriers',
-  'trackon',
-  'trackon-courier',
-  'shree-maruti',
-  'shree-maruti-courier',
-  'shree-tirupati',
-  'shree-tirupati-courier',
-  'anjani-courier',
-  'india-post',
-]);
-
-function isIndianDomesticCarrier(courierCode?: string | null): boolean {
-  if (!courierCode) return false;
-  return INDIAN_DOMESTIC_CARRIER_CODES.has(courierCode.trim().toLowerCase());
-}
-
 function classifyRoutineCheckpointText(combined: string): KSRTrackingStatus | string | null {
   const hasCompletedPickup =
     /\bpicked[\s_-]*up\b/i.test(combined) ||
@@ -40,7 +13,10 @@ function classifyRoutineCheckpointText(combined: string): KSRTrackingStatus | st
     (combined.includes('not picked') ||
       combined.includes('not_picked') ||
       combined.includes('awaiting pickup') ||
-      combined.includes('ready for pickup'))
+      combined.includes('ready for pickup') ||
+      combined.includes('pickup cancel') ||
+      combined.includes('pick up cancel') ||
+      combined.includes('pickup_cancel'))
   ) {
     return 'Shipment Created';
   }
@@ -190,6 +166,27 @@ function hasExplicitDeliveryText(detailLower: string): boolean {
   );
 }
 
+function hasExplicitOutForDeliveryText(detailLower: string): boolean {
+  if (!detailLower) return false;
+  return (
+    detailLower.includes('out_for_delivery') ||
+    detailLower.includes('out for delivery') ||
+    /\bofd\b/i.test(detailLower) ||
+    detailLower.includes('with delivery courier') ||
+    detailLower.includes('on vehicle for delivery')
+  );
+}
+
+function isScheduledForDeliveryText(textLower: string): boolean {
+  if (!textLower) return false;
+  return (
+    /\bscheduled\s+for\s+delivery\b/i.test(textLower) ||
+    /\bschedule\s+for\s+delivery\b/i.test(textLower) ||
+    /\bdelivery\s+scheduled\b/i.test(textLower) ||
+    /\bscheduled\s+delivery\b/i.test(textLower)
+  );
+}
+
 function classifyNonDeliveryDetail(detailLower: string): KSRTrackingStatus | string | null {
   if (!detailLower) return null;
   const textMatch = classifyRoutineCheckpointText(detailLower);
@@ -210,6 +207,74 @@ function classifyNonDeliveryDetail(detailLower: string): KSRTrackingStatus | str
   return null;
 }
 
+function hasExplicitReturnText(detailLower: string): boolean {
+  if (!detailLower) return false;
+  if (
+    /\bnot\s+return/i.test(detailLower) ||
+    /\bno\s+return/i.test(detailLower) ||
+    /\breturn\s+not\b/i.test(detailLower) ||
+    /\brto\s+cancel+e?d\b/i.test(detailLower) ||
+    /\bcancel+e?d?\s+rto\b/i.test(detailLower) ||
+    /\bnon[\s-]*returnable\b/i.test(detailLower) ||
+    /\breturn(?:ed|ing)?\s+(?:back\s+)?to\s+(?:the\s+)?(?:hub|branch|centre|center|facility|warehouse|station|depot)\b/i.test(detailLower)
+  ) {
+    return false;
+  }
+  return (
+    /\brto\b/i.test(detailLower) ||
+    detailLower.includes('return_to_') ||
+    /\breturn(?:ed|ing)?\s+(?:back\s+)?to\s+(?:the\s+)?(?:origin|sender|shipper|consignor)\b/i.test(detailLower) ||
+    /\breturn\s+(?:in\s+transit|in\s+progress|out\s+for\s+delivery|initiated|started)\b/i.test(detailLower) ||
+    /^\s*return(?:ed|ing)?\s*$/i.test(detailLower)
+  );
+}
+
+function hasExplicitCancelledText(detailLower: string): boolean {
+  if (!detailLower) return false;
+  if (
+    /\bnot\s+cancel+e?d\b/i.test(detailLower) ||
+    /\bcancellation\s+(?:rejected|declined|failed|reversed|withdrawn)\b/i.test(detailLower) ||
+    /\b(?:rto|pickup|pick[\s_-]*up|delivery\s+attempt|attempt|cod|request)\s+cancel+e?d\b/i.test(detailLower) ||
+    /\breschedul/i.test(detailLower)
+  ) {
+    return false;
+  }
+  return (
+    /\b(?:shipment|order|parcel|package|awb|consignment|waybill|booking|tracking)\s+(?:is\s+|has\s+been\s+|was\s+)?cancel+(?:ed|lation)\b/i.test(detailLower) ||
+    /\bcancel+e?d\s+(?:shipment|order|parcel|package|awb|consignment|waybill|booking)\b/i.test(detailLower) ||
+    /\bcancel+e?d\s+by\s+(?:shipper|sender|seller|merchant|customer|consignor|consignee|courier|carrier)\b/i.test(detailLower) ||
+    /^\s*cancel+e?d\s*$/i.test(detailLower)
+  );
+}
+
+function classifyFallbackDetail(detailLower: string, isException = false): KSRTrackingStatus | string {
+  if (hasExplicitCancelledText(detailLower)) {
+    return 'Cancelled';
+  }
+  if (hasExplicitDeliveryText(detailLower)) {
+    return 'Delivered';
+  }
+  if (hasExplicitOutForDeliveryText(detailLower)) {
+    return 'Out For Delivery';
+  }
+  return classifyNonDeliveryDetail(detailLower) || (isException ? 'Delivery Exception' : 'In Transit');
+}
+
+function resolveOutForDeliveryStatus(
+  subLower: string,
+  detailLower: string
+): KSRTrackingStatus | string {
+  // Upstream TrackingMore V5 maps carrier scans like "At Processing Centre, Scheduled for delivery"
+  // into out_for_delivery even though the shipment has not gone out for physical delivery yet.
+  if (
+    isScheduledForDeliveryText(`${subLower} ${detailLower}`) &&
+    !hasExplicitOutForDeliveryText(detailLower)
+  ) {
+    return classifyNonDeliveryDetail(detailLower) || 'In Transit';
+  }
+  return 'Out For Delivery';
+}
+
 /**
  * Maps TrackingMore V5 status + sub_status + milestone + detail text into KSR shipment statuses.
  */
@@ -225,35 +290,39 @@ export function mapTrackingMoreStatus(
   const detail = (detailText || '').trim().toLowerCase();
   const combined = `${sub} ${ms} ${detail}`;
 
-  const isReturn =
+  const hasReturnSignal =
     ds === 'return' ||
     ms === 'return' ||
-    /\brto\b/i.test(combined) ||
-    combined.includes('return_to_') ||
-    combined.includes('return to origin') ||
-    combined.includes('return to sender') ||
-    combined.includes('return to shipper') ||
-    combined.includes('returned to shipper') ||
-    combined.includes('returned to sender') ||
-    combined.includes('returned to origin') ||
-    combined.includes('return in transit') ||
-    sub.startsWith('return');
+    sub.startsWith('return') ||
+    hasExplicitReturnText(detail);
 
-  if (isReturn) {
-    if (combined.includes('out_for_delivery') || combined.includes('out for delivery') || /\bofd\b/i.test(combined)) {
-      return 'Return Out For Delivery';
+  if (hasReturnSignal) {
+    // Only mark Returned / Return Out For Delivery when scan notes explicitly confirm a return
+    if (hasExplicitReturnText(detail)) {
+      if (hasExplicitOutForDeliveryText(detail)) {
+        return 'Return Out For Delivery';
+      }
+      return 'Returned';
     }
-    return 'Returned';
+
+    return classifyFallbackDetail(detail, ds === 'exception');
   }
 
-  if (
+  const hasCancelSignal =
+    ds === 'cancelled' ||
+    ds === 'canceled' ||
+    ms === 'cancelled' ||
+    ms === 'canceled' ||
     sub.includes('cancel') ||
-    combined.includes('shipment cancelled') ||
-    combined.includes('order cancelled') ||
-    combined.includes('canceled by') ||
-    combined.includes('cancelled by')
-  ) {
-    return 'Cancelled';
+    hasExplicitCancelledText(detail);
+
+  if (hasCancelSignal) {
+    // Only mark Cancelled when scan notes explicitly confirm shipment cancellation
+    if (hasExplicitCancelledText(detail)) {
+      return 'Cancelled';
+    }
+
+    return classifyFallbackDetail(detail, ds === 'exception');
   }
 
   switch (ds) {
@@ -269,11 +338,11 @@ export function mapTrackingMoreStatus(
     }
 
     case 'out_for_delivery':
-      return 'Out For Delivery';
+      return resolveOutForDeliveryStatus(sub, detail);
 
     case 'available_for_pickup':
-      if (combined.includes('out_for_delivery') || combined.includes('out for delivery')) {
-        return 'Out For Delivery';
+      if (hasExplicitOutForDeliveryText(detail) || (combined.includes('out_for_delivery') && !isScheduledForDeliveryText(`${sub} ${detail}`))) {
+        return resolveOutForDeliveryStatus(sub, detail);
       }
       return 'At Hub';
 
@@ -285,7 +354,10 @@ export function mapTrackingMoreStatus(
 
     case 'in_transit': {
       if (ms === 'out_for_delivery') {
-        return 'Out For Delivery';
+        return resolveOutForDeliveryStatus(sub, detail);
+      }
+      if (isScheduledForDeliveryText(`${sub} ${detail}`) && !hasExplicitOutForDeliveryText(detail)) {
+        return classifyNonDeliveryDetail(detail) || 'In Transit';
       }
       const textMatch = classifyRoutineCheckpointText(combined);
       if (textMatch) {
@@ -310,7 +382,10 @@ export function mapTrackingMoreStatus(
 
     default: {
       if (ms === 'out_for_delivery') {
-        return 'Out For Delivery';
+        return resolveOutForDeliveryStatus(sub, detail);
+      }
+      if (isScheduledForDeliveryText(`${sub} ${detail}`) && !hasExplicitOutForDeliveryText(detail)) {
+        return classifyNonDeliveryDetail(detail) || 'In Transit';
       }
       if (hasExplicitDeliveryText(detail) || (ms === 'delivered' && !detail)) {
         return 'Delivered';
@@ -372,21 +447,28 @@ export function extractTrackingMoreEdd(item: TrackingMoreV5Package | Record<stri
   return null;
 }
 
+function isInternationalShipment(shipmentType?: string | null): boolean {
+  return (shipmentType || '').trim().toLowerCase() === 'international';
+}
+
 function parseEventTimestamp(
   rawDate: string | null | undefined,
-  courierCode?: string | null
+  shipmentType?: string | null
 ): Date | null {
   if (!rawDate) return null;
   let ts = String(rawDate).trim();
   if (!ts) return null;
 
+  const isInternational = isInternationalShipment(shipmentType);
+  const fallbackOffset = isInternational ? 'Z' : '+05:30';
+
   if (/^\d{4}-\d{2}-\d{2}$/.test(ts)) {
-    ts = `${ts}T00:00:00+05:30`;
+    ts = `${ts}T00:00:00${fallbackOffset}`;
   } else if (!/(?:[zZ]|[+-]\d{2}(?::?\d{2})?)$/.test(ts)) {
     const normalizedSep = ts.includes(' ') && !ts.includes('T') ? ts.replace(' ', 'T') : ts;
-    ts = `${normalizedSep}+05:30`;
-  } else if (/(?:[zZ]|[+-]00(?::?00)?)$/.test(ts) && isIndianDomesticCarrier(courierCode)) {
-    // TrackingMore V5 attaches Z / +00:00 onto offset-less IST scans from Indian domestic couriers
+    ts = `${normalizedSep}${fallbackOffset}`;
+  } else if (!isInternational && /(?:[zZ]|[+-]00(?::?00)?)$/.test(ts)) {
+    // TrackingMore V5 attaches Z / +00:00 onto offset-less IST scans for Domestic shipments
     const normalizedSep = ts.includes(' ') && !ts.includes('T') ? ts.replace(' ', 'T') : ts;
     ts = normalizedSep.replace(/(?:[zZ]|[+-]00(?::?00)?)$/, '+05:30');
   }
@@ -417,10 +499,10 @@ function buildV5EventLocation(cp: TrackingMoreV5Event, trackingNumber: string): 
 export function normalizeTrackingMorePayload(
   item: TrackingMoreV5Package,
   officialTrackingId?: string | null,
-  courierCode?: string | null
+  _courierCode?: string | null,
+  shipmentType?: string | null
 ): NormalizedTrackingMorePayload {
   const trackingNumber = officialTrackingId || item.tracking_number;
-  const effectiveCourierCode = (courierCode || item.courier_code || '').trim().toLowerCase();
   const mainStatus = (item.status || '').trim().toLowerCase();
   const mainSubStatus = (item.sub_status || '').trim();
   const latestMilestone = (item.latest_milestone || '').trim();
@@ -432,7 +514,7 @@ export function normalizeTrackingMorePayload(
   for (const cp of rawEvents) {
     if (!cp || typeof cp !== 'object') continue;
 
-    const occurredAt = parseEventTimestamp(cp.event_date, effectiveCourierCode);
+    const occurredAt = parseEventTimestamp(cp.event_date, shipmentType);
     if (!occurredAt) continue;
 
     const rawDetail =
@@ -484,7 +566,7 @@ export function normalizeTrackingMorePayload(
     : latestCheckpoint?.status || 'Shipment Created';
   const overallStatus = rawOverallStatus === 'Pickup Requested' ? 'Shipment Created' : rawOverallStatus;
 
-  const deliveryDate = parseEventTimestamp(item.delivery_date, effectiveCourierCode);
+  const deliveryDate = parseEventTimestamp(item.delivery_date, shipmentType);
   const currentLocation = latestCheckpoint?.location || '';
   const estimatedDelivery = extractTrackingMoreEdd(item);
 

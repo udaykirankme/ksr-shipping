@@ -81,7 +81,16 @@ export const shipmentService = {
     });
   },
 
-  async updateStatus(id: string, data: { status: string, location?: string, occurred_at?: string, note?: string, version: number }) {
+  async decideProfit(id: string, profit_decision: 'zero' | 'keep', version?: number) {
+    return apiFetch(`${API_BASE}/shipments/${id}/profit-decision`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ profit_decision, ...(version !== undefined ? { version } : {}) })
+    });
+  },
+
+  async updateStatus(id: string, data: { status: string, location?: string, occurred_at?: string, note?: string, version: number, profit_decision?: 'zero' | 'keep' }) {
     return apiFetch(`${API_BASE}/shipments/${id}/status`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -90,7 +99,7 @@ export const shipmentService = {
     });
   },
 
-  async editStatus(id: string, historyId: string, data: { status: string, location?: string, occurred_at?: string, note?: string, version?: number }) {
+  async editStatus(id: string, historyId: string, data: { status: string, location?: string, occurred_at?: string, note?: string, version?: number, profit_decision?: 'zero' | 'keep' }) {
     return apiFetch(`${API_BASE}/shipments/${id}/status/${historyId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -99,17 +108,20 @@ export const shipmentService = {
     });
   },
 
-  async undoStatus(id: string) {
+  async undoStatus(id: string, profit_decision?: 'zero' | 'keep') {
     return apiFetch(`${API_BASE}/shipments/${id}/status/undo`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(profit_decision ? { profit_decision } : {}),
       credentials: 'include'
     });
   },
 
-  async deleteStatusHistory(id: string, historyId: string) {
+  async deleteStatusHistory(id: string, historyId: string, profit_decision?: 'zero' | 'keep') {
     return apiFetch(`${API_BASE}/shipments/${id}/status/${historyId}`, {
       method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(profit_decision ? { profit_decision } : {}),
       credentials: 'include'
     });
   },

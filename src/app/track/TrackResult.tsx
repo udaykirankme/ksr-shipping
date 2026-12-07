@@ -1311,7 +1311,7 @@ export default function TrackResult({
 
                       {/* Timestamp on mobile when hidden in header */}
                       {stageTimestamp && (
-                        <p className="text-[10px] text-gray-500 font-medium mt-0.5 xs:hidden">
+                        <p className="text-[10px] text-gray-500 font-medium mt-0.5 xs:hidden" suppressHydrationWarning>
                           {stageTimestamp.full || stageTimestamp.date}
                         </p>
                       )}

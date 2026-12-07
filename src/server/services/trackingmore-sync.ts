@@ -241,7 +241,7 @@ export async function applyTrackingMoreUpdate(
           (existing) =>
             !matchedExistingIds.has(existing.id) &&
             !existing.updated_by &&
-            existing.occurred_at.getTime() - cp.occurred_at.getTime() === IST_DOUBLE_OFFSET_MS &&
+            Math.abs(existing.occurred_at.getTime() - cp.occurred_at.getTime()) === IST_DOUBLE_OFFSET_MS &&
             isSameLocationAndNote(existing, cp)
         );
         if (shiftedMatch) {
@@ -327,13 +327,24 @@ export async function applyTrackingMoreUpdate(
         !isExistingDelivered ||
         candidateStatus === 'Delivered' ||
         isCancelledOrReturnedStatus(candidateStatus);
+      const hasManualProgressAtOrAboveExisting = currentHistory.some(
+        (evt) => Boolean(evt.updated_by) && getStatusRank(evt.status, evt.note) >= existingRank
+      );
+      const shouldReconcileDowngradedStatus =
+        repairedEvents > 0 &&
+        !isExistingDelivered &&
+        !hasManualProgressAtOrAboveExisting &&
+        currentHistory.length > 0 &&
+        candidateRank < existingRank &&
+        candidateStatus !== freshShipment.current_status;
 
       if (
         allowTerminalOverride &&
         (candidateRank > existingRank ||
           (candidateRank === existingRank &&
             candidateStatus !== freshShipment.current_status &&
-            candidateRank < 100))
+            candidateRank < 100) ||
+          shouldReconcileDowngradedStatus)
       ) {
         updateData.current_status = candidateStatus;
         hasMeaningfulChange = true;
@@ -347,12 +358,11 @@ export async function applyTrackingMoreUpdate(
         }
 
         if (isCancelledOrReturnedStatus(candidateStatus)) {
-          updateData.profit = 0;
+          if (!isCancelledOrReturnedStatus(freshShipment.current_status) || !freshShipment.profit_decision) {
+            updateData.profit_decision = 'pending';
+          }
         } else if (isCancelledOrReturnedStatus(freshShipment.current_status)) {
-          const received = Number(freshShipment.received_amount) || 0;
-          const paid = Number(freshShipment.paid_amount) || 0;
-          const misc = Number((freshShipment as any).miscellaneous_charges) || 0;
-          updateData.profit = Math.round((received - paid - misc) * 100) / 100;
+          updateData.profit_decision = null;
         }
       }
 
@@ -360,7 +370,7 @@ export async function applyTrackingMoreUpdate(
         freshShipment.delivered_at &&
         repairedEvents > 0 &&
         normalized.delivery_date &&
-        freshShipment.delivered_at.getTime() - normalized.delivery_date.getTime() === IST_DOUBLE_OFFSET_MS
+        Math.abs(freshShipment.delivered_at.getTime() - normalized.delivery_date.getTime()) === IST_DOUBLE_OFFSET_MS
       ) {
         updateData.delivered_at = normalized.delivery_date;
         hasMeaningfulChange = true;
@@ -427,6 +437,7 @@ export async function syncShipmentWithTrackingMore(
       tracking_id: true,
       official_tracking_id: true,
       service: true,
+      shipment_type: true,
       receiver_pincode: true,
       current_status: true,
       estimated_delivery: true,
@@ -560,7 +571,12 @@ export async function syncShipmentWithTrackingMore(
     await retrackPackages([trackingItem.id]);
   }
 
-  const normalized = normalizeTrackingMorePayload(trackingItem, officialTrackingId, courierCode);
+  const normalized = normalizeTrackingMorePayload(
+    trackingItem,
+    officialTrackingId,
+    courierCode,
+    shipment.shipment_type
+  );
   return applyTrackingMoreUpdate(shipment.id, normalized);
 }
 
@@ -582,6 +598,7 @@ export async function registerAndSyncTrackingMore(shipmentId: string): Promise<T
         tracking_id: true,
         official_tracking_id: true,
         service: true,
+        shipment_type: true,
         receiver_pincode: true,
         current_status: true,
         estimated_delivery: true,
@@ -641,7 +658,12 @@ export async function registerAndSyncTrackingMore(shipmentId: string): Promise<T
       };
     }
 
-    const normalized = normalizeTrackingMorePayload(trackingItem, officialTrackingId, courierCode);
+    const normalized = normalizeTrackingMorePayload(
+      trackingItem,
+      officialTrackingId,
+      courierCode,
+      shipment.shipment_type
+    );
     return await applyTrackingMoreUpdate(shipment.id, normalized);
   } catch (err: any) {
     console.warn(`[TrackingMore V5] registerAndSyncTrackingMore failed for ${shipmentId}: ${err?.message || 'Unknown error'}`);

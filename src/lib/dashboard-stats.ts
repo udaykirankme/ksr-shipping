@@ -1,4 +1,3 @@
-import { isCancelledOrReturnedStatus } from '@/lib/courier/normalization';
 import { prisma } from '@/lib/db';
 import { getBusinessMonthRange } from '@/lib/datetime';
 import { resolveMilestoneFromHistory } from '@/lib/courier/normalization';
@@ -10,6 +9,7 @@ export type DashboardStats = {
   monthlyRevenue: number;
   monthlyProfit: number;
   monthlyWeight: number;
+  pendingProfitConfirmations: number;
   recentShipments: unknown[];
   statusCounts: Record<string, number>;
   stageCounts: Record<number, number>;
@@ -29,6 +29,7 @@ export async function getDashboardStats(month?: number, year?: number): Promise<
     deliveredShipments,
     financials,
     monthShipmentsForProfit,
+    pendingProfitConfirmations,
     statusGroups,
     activeShipmentsForStages,
     recentShipments,
@@ -43,7 +44,10 @@ export async function getDashboardStats(month?: number, year?: number): Promise<
     }),
     prisma.shipment.findMany({
       where: monthWhere,
-      select: { profit: true, current_status: true },
+      select: { profit: true },
+    }),
+    prisma.shipment.count({
+      where: { ...ACTIVE_SHIPMENT_WHERE, profit_decision: 'pending' },
     }),
     prisma.shipment.groupBy({
       by: ['current_status'],
@@ -105,9 +109,6 @@ export async function getDashboardStats(month?: number, year?: number): Promise<
   const monthlyWeight = Math.round(rawWeight * 100) / 100;
 
   const monthlyProfit = monthShipmentsForProfit.reduce((sum, s) => {
-    if (isCancelledOrReturnedStatus(s.current_status)) {
-      return sum;
-    }
     return sum + (s.profit ?? 0);
   }, 0);
 
@@ -117,6 +118,7 @@ export async function getDashboardStats(month?: number, year?: number): Promise<
     monthlyRevenue: financials._sum.received_amount ?? 0,
     monthlyProfit,
     monthlyWeight,
+    pendingProfitConfirmations,
     recentShipments: JSON.parse(JSON.stringify(recentShipments)),
     statusCounts,
     stageCounts,

@@ -1,7 +1,5 @@
 "use client";
 
-import { isCancelledOrReturnedStatus } from '@/lib/courier/normalization';
-
 import { useState, useEffect, useRef, useCallback } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -44,6 +42,7 @@ interface ShipmentData {
   medium?: string;
   booked_date: string;
   profit?: number;
+  profit_decision?: string | null;
   [key: string]: unknown;
 }
 
@@ -804,15 +803,22 @@ const handleStatusFilterChange = (val: string) => {
                     </div>
                   </td>
                   <td className="whitespace-nowrap px-2.5 py-3.5">
-                    <Badge variant={shipment.current_status === 'Delivered' ? 'success' : shipment.current_status === 'Shipment Created' ? 'default' : 'warning'} className="text-[11px] px-2 py-0.5 font-medium">
-                      {shipment.current_status}
-                    </Badge>
+                    <div className="flex flex-col items-start gap-1">
+                      <Badge variant={shipment.current_status === 'Delivered' ? 'success' : shipment.current_status === 'Shipment Created' ? 'default' : 'warning'} className="text-[11px] px-2 py-0.5 font-medium">
+                        {shipment.current_status}
+                      </Badge>
+                      {shipment.profit_decision === 'pending' && (
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-800 border border-amber-200">
+                          Profit needs confirmation
+                        </span>
+                      )}
+                    </div>
                   </td>
                   <td className="text-xs sm:text-sm text-gray-600 whitespace-nowrap px-2.5 py-3.5">
                     {formatDate(shipment.booked_date)}
                   </td>
                   <td className="text-right font-bold text-gray-900 whitespace-nowrap px-2.5 py-3.5 text-xs sm:text-sm">
-                    {formatCurrency(isCancelledOrReturnedStatus(shipment.current_status) ? 0 : (shipment.profit || 0))}
+                    {formatCurrency(shipment.profit || 0)}
                   </td>
                   <td className="w-12 whitespace-nowrap px-2 py-3.5 text-center" onClick={(e) => e.stopPropagation()}>
                     <div className="flex items-center justify-center">

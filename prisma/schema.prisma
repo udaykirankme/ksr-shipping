@@ -48,6 +48,7 @@ model Shipment {
   received_amount  Float?                  @default(0)
   miscellaneous_charges Float?             @default(0)
   profit           Float?                  @default(0)
+  profit_decision  String?                 @db.VarChar(10)
   
   current_status   String                  @default("Shipment Created") @db.VarChar(255)
   current_location String?                 @db.VarChar(150)

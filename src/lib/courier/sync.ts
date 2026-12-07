@@ -179,12 +179,11 @@ export async function syncTrackingCore(shipmentId: string, options?: SyncOptions
     if (highestAchievedEvent && (highestRank > existingRank || (highestRank === existingRank && highestAchievedEvent.status !== freshShipment.current_status))) {
       updateData.current_status = highestAchievedEvent.status;
       if (isCancelledOrReturnedStatus(highestAchievedEvent.status)) {
-        updateData.profit = 0;
+        if (!isCancelledOrReturnedStatus(freshShipment.current_status) || !freshShipment.profit_decision) {
+          updateData.profit_decision = 'pending';
+        }
       } else if (isCancelledOrReturnedStatus(freshShipment.current_status)) {
-        const received = Number(freshShipment.received_amount) || 0;
-        const paid = Number(freshShipment.paid_amount) || 0;
-        const misc = Number((freshShipment as any).miscellaneous_charges) || 0;
-        updateData.profit = Math.round((received - paid - misc) * 100) / 100;
+        updateData.profit_decision = null;
       }
     }
 

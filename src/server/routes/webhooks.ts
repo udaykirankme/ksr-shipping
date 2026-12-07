@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { isCancelledOrReturnedStatus } from '@/lib/courier/normalization';
-import { getTrackingMode } from '@/lib/courier/registry';
+import { getTrackingMode, getTrackingMoreCode } from '@/lib/courier/registry';
 import { normalizeTrackingMorePayload } from '@/lib/courier/trackingmore-normalizer';
 import { applyTrackingMoreUpdate } from '@/server/services/trackingmore-sync';
 import { Router, Request, Response, NextFunction } from 'express';
@@ -166,6 +166,7 @@ export const processWebhookEventCore = async (
           received_amount: true,
           paid_amount: true,
           miscellaneous_charges: true,
+          profit_decision: true,
           estimated_delivery: true,
           num_packages: true,
         }
@@ -244,12 +245,11 @@ export const processWebhookEventCore = async (
           updateData.delivered_at = occurredAt;
         }
         if (isCancelledOrReturnedStatus(normalizedStatus)) {
-          updateData.profit = 0;
+          if (!isCancelledOrReturnedStatus(freshShipment.current_status) || !freshShipment.profit_decision) {
+            updateData.profit_decision = 'pending';
+          }
         } else if (isCancelledOrReturnedStatus(freshShipment.current_status)) {
-          const received = Number(freshShipment.received_amount) || 0;
-          const paid = Number(freshShipment.paid_amount) || 0;
-          const misc = Number((freshShipment as any).miscellaneous_charges) || 0;
-          updateData.profit = Math.round((received - paid - misc) * 100) / 100;
+          updateData.profit_decision = null;
         }
       }
 
@@ -602,7 +602,7 @@ router.post(['/trackingmore', '/trackingmore/'], async (req: Request & { rawBody
 
       const shipment = await prisma.shipment.findUnique({
         where: { official_tracking_id: trackingNumber },
-        select: { id: true, service: true },
+        select: { id: true, service: true, shipment_type: true },
       });
 
       if (!shipment) {
@@ -618,7 +618,13 @@ router.post(['/trackingmore', '/trackingmore/'], async (req: Request & { rawBody
         continue;
       }
 
-      const normalized = normalizeTrackingMorePayload(item, trackingNumber);
+      const courierCode = getTrackingMoreCode(shipment.service);
+      const normalized = normalizeTrackingMorePayload(
+        item,
+        trackingNumber,
+        courierCode,
+        shipment.shipment_type
+      );
       await applyTrackingMoreUpdate(shipment.id, normalized);
       processedCount++;
     }
