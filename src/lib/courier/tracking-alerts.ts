@@ -20,6 +20,7 @@ export const TRACKING_ALERT_SETTING_KEYS = {
 } as const;
 
 export const SNOOZED_ALERTS_STORAGE_KEY = 'ksr_snoozed_tracking_alerts_v1';
+export const SNOOZE_DURATION_MS = 24 * 60 * 60 * 1000;
 
 export interface AlertHistoryEntry {
   status?: string | null;
@@ -212,24 +213,55 @@ export function evaluateTrackingAlert(
   };
 }
 
-export function getSnoozedAlertKeys(): Set<string> {
-  if (typeof window === 'undefined') return new Set();
+function readActiveSnoozeMap(nowMs: number = Date.now()): Record<string, number> {
+  if (typeof window === 'undefined') return {};
   try {
     const raw = window.localStorage.getItem(SNOOZED_ALERTS_STORAGE_KEY);
-    if (!raw) return new Set();
+    if (!raw) return {};
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? new Set(parsed.map(String)) : new Set();
+
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const active: Record<string, number> = {};
+      let pruned = false;
+      for (const [key, expiresAt] of Object.entries(parsed)) {
+        if (typeof expiresAt === 'number' && Number.isFinite(expiresAt) && expiresAt > nowMs) {
+          active[key] = expiresAt;
+        } else {
+          pruned = true;
+        }
+      }
+      if (pruned) {
+        if (Object.keys(active).length > 0) {
+          window.localStorage.setItem(SNOOZED_ALERTS_STORAGE_KEY, JSON.stringify(active));
+        } else {
+          window.localStorage.removeItem(SNOOZED_ALERTS_STORAGE_KEY);
+        }
+      }
+      return active;
+    }
+
+    // Legacy entries had no expiry timestamp; clear them so snoozes strictly expire after 24 hours.
+    window.localStorage.removeItem(SNOOZED_ALERTS_STORAGE_KEY);
+    return {};
   } catch {
-    return new Set();
+    return {};
   }
 }
 
-export function snoozeTrackingAlertKey(snoozeKey: string): void {
+export function getSnoozedAlertKeys(nowMs: number = Date.now()): Set<string> {
+  return new Set(Object.keys(readActiveSnoozeMap(nowMs)));
+}
+
+export function snoozeTrackingAlertKey(
+  snoozeKey: string,
+  durationMs: number = SNOOZE_DURATION_MS,
+): void {
   if (typeof window === 'undefined' || !snoozeKey) return;
   try {
-    const keys = getSnoozedAlertKeys();
-    keys.add(snoozeKey);
-    window.localStorage.setItem(SNOOZED_ALERTS_STORAGE_KEY, JSON.stringify(Array.from(keys)));
+    const nowMs = Date.now();
+    const active = readActiveSnoozeMap(nowMs);
+    active[snoozeKey] = nowMs + durationMs;
+    window.localStorage.setItem(SNOOZED_ALERTS_STORAGE_KEY, JSON.stringify(active));
   } catch {
     // Ignore storage errors
   }
