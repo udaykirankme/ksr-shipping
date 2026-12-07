@@ -949,11 +949,16 @@ router.put('/shipments/:id', async (req, res) => {
       (shipment as any).medium = medium;
     }
 
+    const prevTrackingId = (current.official_tracking_id || '').trim().toUpperCase();
+    const nextTrackingId = (shipment.official_tracking_id || '').trim().toUpperCase();
+    const prevCourierCode = getTrackingMoreCode(current.service) || normalizeServiceSlug(current.service);
+    const nextCourierCode = getTrackingMoreCode(shipment.service) || normalizeServiceSlug(shipment.service);
+
     const trackingIdentifierChanged =
-      shipment.official_tracking_id !== current.official_tracking_id ||
-      shipment.service !== current.service ||
+      nextTrackingId !== prevTrackingId ||
+      nextCourierCode !== prevCourierCode ||
       (getTrackingMoreCode(shipment.service) === 'dpd' &&
-        shipment.receiver_pincode !== current.receiver_pincode);
+        (shipment.receiver_pincode || '').trim() !== (current.receiver_pincode || '').trim());
 
     if (
       trackingIdentifierChanged &&

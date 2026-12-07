@@ -1,3 +1,4 @@
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { runWithShipmentLock } from '@/lib/concurrency';
 import { getStatusRank } from '@/lib/courier/types';
@@ -7,7 +8,7 @@ import { parseCalendarDate } from '@/lib/datetime';
 import { getTrackingMode, getTrackingMoreCode } from '@/lib/courier/registry';
 import {
   createTracking,
-  getTracking,
+  lookupTracking,
   retrackPackages,
   TrackingMoreCreateResult,
   TrackingMoreV5Package,
@@ -69,13 +70,14 @@ function buildCreateOptions(courierCode: string, receiverPincode?: string | null
 }
 
 const IMPORT_COOLDOWN_MS = 60_000;
-const REIMPORT_MIN_AGE_MS = 2 * 60 * 1000;
+const REIMPORT_MIN_AGE_MS = 5 * 60 * 1000;
+const OTHER_SHIPMENT_RECENT_WINDOW_MS = 10 * 60 * 1000;
 
 const inFlightImports = new Map<string, Promise<TrackingMoreCreateResult>>();
 const recentImportTimestamps = new Map<string, number>();
 
 function buildImportKey(courierCode: string, trackingNumber: string): string {
-  return `${courierCode.trim().toLowerCase()}:${trackingNumber.trim().toLowerCase()}`;
+  return `${courierCode.trim().toLowerCase()}:${trackingNumber.trim().toUpperCase()}`;
 }
 
 function pruneExpiredImportCooldowns(nowMs: number): void {
@@ -87,10 +89,50 @@ function pruneExpiredImportCooldowns(nowMs: number): void {
   }
 }
 
+async function withTrackingMoreImportLock<T>(
+  courierCode: string,
+  trackingNumber: string,
+  fn: (tx: Prisma.TransactionClient) => Promise<T>
+): Promise<T> {
+  const cleanCode = courierCode.trim().toLowerCase();
+  const cleanNumber = trackingNumber.trim().toUpperCase();
+
+  return prisma.$transaction(
+    async (tx) => {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`tm:${cleanCode}`}), hashtext(${cleanNumber}))`;
+      return fn(tx);
+    },
+    { maxWait: 10000, timeout: 25000 }
+  );
+}
+
+async function hasRecentSiblingShipmentRegistration(
+  tx: Prisma.TransactionClient,
+  shipmentId: string,
+  courierCode: string,
+  trackingNumber: string
+): Promise<boolean> {
+  const windowStart = new Date(Date.now() - OTHER_SHIPMENT_RECENT_WINDOW_MS);
+  const candidates = await tx.shipment.findMany({
+    where: {
+      id: { not: shipmentId },
+      official_tracking_id: { equals: trackingNumber.trim(), mode: 'insensitive' },
+      OR: [
+        { created_at: { gte: windowStart } },
+        { updated_at: { gte: windowStart } },
+      ],
+    },
+    select: { id: true, service: true },
+  });
+
+  return candidates.some((row) => getTrackingMoreCode(row.service) === courierCode);
+}
+
 async function createTrackingWithCooldown(
   trackingNumber: string,
   courierCode: string,
-  receiverPincode?: string | null
+  receiverPincode?: string | null,
+  currentShipmentId?: string
 ): Promise<TrackingMoreCreateResult> {
   const key = buildImportKey(courierCode, trackingNumber);
 
@@ -112,17 +154,64 @@ async function createTrackingWithCooldown(
 
   const importPromise = (async (): Promise<TrackingMoreCreateResult> => {
     try {
-      const result = await createTracking(
-        trackingNumber,
-        courierCode,
-        buildCreateOptions(courierCode, receiverPincode)
-      );
-      if (result.ok || result.duplicate) {
-        const finishedAt = Date.now();
-        recentImportTimestamps.set(key, finishedAt);
-        pruneExpiredImportCooldowns(finishedAt);
-      }
-      return result;
+      return await withTrackingMoreImportLock(courierCode, trackingNumber, async (tx) => {
+        const innerNowMs = Date.now();
+        const innerLastImportedAt = recentImportTimestamps.get(key);
+        if (innerLastImportedAt !== undefined && innerNowMs - innerLastImportedAt < IMPORT_COOLDOWN_MS) {
+          return {
+            ok: true,
+            skipped: true,
+            duplicate: true,
+            tracking: null,
+          };
+        }
+
+        const lookup = await lookupTracking(trackingNumber, courierCode);
+        if (lookup.status === 'found') {
+          recentImportTimestamps.set(key, Date.now());
+          return {
+            ok: true,
+            duplicate: true,
+            tracking: lookup.tracking,
+          };
+        }
+        if (lookup.status === 'error') {
+          return {
+            ok: false,
+            tracking: null,
+            error: lookup.error || 'TrackingMore lookup unavailable',
+          };
+        }
+
+        if (currentShipmentId) {
+          const siblingRecent = await hasRecentSiblingShipmentRegistration(
+            tx,
+            currentShipmentId,
+            courierCode,
+            trackingNumber
+          );
+          if (siblingRecent) {
+            return {
+              ok: true,
+              skipped: true,
+              duplicate: true,
+              tracking: null,
+            };
+          }
+        }
+
+        const result = await createTracking(
+          trackingNumber,
+          courierCode,
+          buildCreateOptions(courierCode, receiverPincode)
+        );
+        if (result.ok || result.duplicate) {
+          const finishedAt = Date.now();
+          recentImportTimestamps.set(key, finishedAt);
+          pruneExpiredImportCooldowns(finishedAt);
+        }
+        return result;
+      });
     } finally {
       inFlightImports.delete(key);
     }
@@ -451,16 +540,37 @@ export async function syncShipmentWithTrackingMore(
     };
   }
 
-  let trackingItem: TrackingMoreV5Package | null = await getTracking(officialTrackingId, courierCode);
+  const lookup = await lookupTracking(officialTrackingId, courierCode);
+  let trackingItem: TrackingMoreV5Package | null = lookup.tracking;
 
-  const shipmentAgeMs = now.getTime() - shipment.created_at.getTime();
-  if (!trackingItem && options?.createIfMissing && shipmentAgeMs > REIMPORT_MIN_AGE_MS) {
+  const lastActivityMs = Math.max(shipment.created_at.getTime(), shipment.updated_at.getTime());
+  const shipmentAgeMs = now.getTime() - lastActivityMs;
+  if (
+    lookup.status === 'not_found' &&
+    options?.createIfMissing &&
+    shipmentAgeMs > REIMPORT_MIN_AGE_MS
+  ) {
     const createRes = await createTrackingWithCooldown(
       officialTrackingId,
       courierCode,
-      shipment.receiver_pincode
+      shipment.receiver_pincode,
+      shipment.id
     );
     trackingItem = createRes.tracking;
+  }
+
+  if (lookup.status === 'error' && !trackingItem) {
+    return {
+      success: true,
+      skipped: true,
+      reason: lookup.error || 'TrackingMore lookup unavailable',
+      shipment_id: shipment.tracking_id,
+      new_events: 0,
+      current_status: shipment.current_status,
+      estimated_delivery: shipment.estimated_delivery,
+      last_sync_at: shipment.updated_at,
+      last_scan_at: shipment.history[0]?.occurred_at ?? null,
+    };
   }
 
   if (!trackingItem) {
@@ -535,7 +645,8 @@ export async function registerAndSyncTrackingMore(shipmentId: string): Promise<T
     const createRes = await createTrackingWithCooldown(
       officialTrackingId,
       courierCode,
-      shipment.receiver_pincode
+      shipment.receiver_pincode,
+      shipment.id
     );
 
     const trackingItem = createRes.tracking;

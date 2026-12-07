@@ -186,6 +186,7 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
   const manualOverrideTrackingRef = useRef<string | null>(null);
   const detectSeqRef = useRef(0);
   const officialTrackingInputRef = useRef<HTMLInputElement>(null);
+  const syncingRef = useRef(false);
 
   // Tracking warning alert state
   const [alertThresholds, setAlertThresholds] = useState<TrackingAlertThresholds>(
@@ -909,7 +910,7 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
   };
 
   const handleSyncTracking = async () => {
-    if (syncing) return;
+    if (syncingRef.current || syncing) return;
     if (!canSyncCourierTracking) {
       setError('Sync tracking is only supported for Delhivery and TrackingMore-enabled shipments.');
       return;
@@ -919,6 +920,7 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
       return;
     }
 
+    syncingRef.current = true;
     setSyncing(true);
     setError('');
     setSuccess('');
@@ -930,6 +932,7 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
     } catch (err: any) {
       console.error('[Sync Error]', err);
       setError(err.message || 'Courier synchronization failed');
+      syncingRef.current = false;
       setSyncing(false);
       return;
     }
@@ -949,6 +952,7 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
       console.error('[Refresh Error after Sync]', refreshErr);
       setError('Tracking synced successfully, but the page could not refresh automatically. Please refresh manually.');
     } finally {
+      syncingRef.current = false;
       setSyncing(false);
     }
   };

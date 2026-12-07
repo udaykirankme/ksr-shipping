@@ -57,6 +57,15 @@ export interface TrackingMoreRetrackResult {
   message?: string;
 }
 
+export type TrackingMoreLookupStatus = 'found' | 'not_found' | 'error';
+
+export interface TrackingMoreLookupResult {
+  status: TrackingMoreLookupStatus;
+  tracking: TrackingMoreV5Package | null;
+  code?: number;
+  error?: string;
+}
+
 interface TrackingMoreV5Response<T> {
   meta?: {
     code?: number;
@@ -241,19 +250,23 @@ export async function createTracking(
 }
 
 /**
- * Calls POST /v5/packages/search with { tracking_numbers, courier_code }.
- * Treats meta.code === 0 as success and meta.code === 1220404 (no package found) as null cleanly.
+ * Calls POST /v5/packages/search with { tracking_numbers, courier_code } and distinguishes
+ * explicit 1220404/not-found from transient network/HTTP errors.
  */
-export async function getTracking(
+export async function lookupTracking(
   trackingNumber: string,
   courierCode: string
-): Promise<TrackingMoreV5Package | null> {
+): Promise<TrackingMoreLookupResult> {
   const apiKey = getApiKey();
   const cleanNumber = (trackingNumber || '').trim();
   const cleanCode = (courierCode || '').trim().toLowerCase();
 
   if (!apiKey || !cleanNumber || !cleanCode) {
-    return null;
+    return {
+      status: 'error',
+      tracking: null,
+      error: !apiKey ? 'TRACKINGMORE_API_KEY not configured' : 'tracking_number and courier_code are required',
+    };
   }
 
   try {
@@ -273,38 +286,63 @@ export async function getTracking(
     > | null;
 
     if (!json) {
+      const msg = response.statusText || `HTTP ${response.status}`;
       if (!response.ok) {
-        console.warn(`[TrackingMore V5] getTracking HTTP ${response.status}: ${response.statusText}`);
+        console.warn(`[TrackingMore V5] getTracking HTTP ${response.status}: ${msg}`);
       }
-      return null;
+      return { status: 'error', tracking: null, code: response.status, error: msg };
     }
 
-    if (json.meta?.code === 1220404) {
-      return null;
+    const metaCode = json.meta?.code;
+
+    if (metaCode === 1220404) {
+      return { status: 'not_found', tracking: null, code: 1220404 };
     }
 
-    if (!response.ok || (json.meta?.code !== undefined && json.meta.code !== 0)) {
+    if (!response.ok || (metaCode !== undefined && metaCode !== 0)) {
+      const msg = json.meta?.message || response.statusText || `HTTP ${response.status}`;
       console.warn(
-        `[TrackingMore V5] getTracking error (${json.meta?.code ?? response.status}): ${json.meta?.message || response.statusText}`
+        `[TrackingMore V5] getTracking error (${metaCode ?? response.status}): ${msg}`
       );
-      return null;
+      return { status: 'error', tracking: null, code: metaCode ?? response.status, error: msg };
     }
 
     const data = json.data;
-    if (!data) return null;
+    if (!data) {
+      return { status: 'not_found', tracking: null, code: metaCode ?? 0 };
+    }
 
     if (Array.isArray(data)) {
+      if (data.length === 0) {
+        return { status: 'not_found', tracking: null, code: metaCode ?? 0 };
+      }
       const match = data.find(
         (item) => (item?.tracking_number || '').trim().toLowerCase() === cleanNumber.toLowerCase()
       );
-      return match ?? data[0] ?? null;
+      const found = match ?? data[0] ?? null;
+      return found
+        ? { status: 'found', tracking: found, code: metaCode ?? 0 }
+        : { status: 'not_found', tracking: null, code: metaCode ?? 0 };
     }
 
-    return data;
+    return { status: 'found', tracking: data, code: metaCode ?? 0 };
   } catch (err: any) {
-    console.warn(`[TrackingMore V5] getTracking failed for ${cleanCode}: ${err?.message || 'Unknown error'}`);
-    return null;
+    const msg = err?.message || 'Unknown error';
+    console.warn(`[TrackingMore V5] getTracking failed for ${cleanCode}: ${msg}`);
+    return { status: 'error', tracking: null, error: msg };
   }
+}
+
+/**
+ * Calls POST /v5/packages/search with { tracking_numbers, courier_code }.
+ * Treats meta.code === 0 as success and meta.code === 1220404 (no package found) as null cleanly.
+ */
+export async function getTracking(
+  trackingNumber: string,
+  courierCode: string
+): Promise<TrackingMoreV5Package | null> {
+  const result = await lookupTracking(trackingNumber, courierCode);
+  return result.tracking;
 }
 
 /**
