@@ -217,7 +217,16 @@ const getRawTimezoneShortLabel = (d: Date = new Date()): string => {
   }
 };
 
-const getTimezoneShortLabel = (d: Date = new Date()): string => {
+const DEFAULT_SSR_TIMEZONE = "Asia/Kolkata";
+
+const getTimezoneShortLabel = (
+  d: Date = new Date(),
+  useLocalTz: boolean = true
+): string => {
+  if (!useLocalTz) {
+    return "IST";
+  }
+
   try {
     const ianaTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
     if (ianaTz === "Asia/Kolkata" || ianaTz === "Asia/Calcutta") {
@@ -260,23 +269,28 @@ interface FormattedTimestamp {
 
 const formatLocalDateTime = (
   d: Date,
-  options?: { twoDigitDay?: boolean }
+  options?: { twoDigitDay?: boolean; useLocalTz?: boolean }
 ): FormattedTimestamp => {
+  const useLocalTz = options?.useLocalTz ?? true;
+  const timeZoneOption = useLocalTz ? {} : { timeZone: DEFAULT_SSR_TIMEZONE };
   const dateStr = d.toLocaleDateString("en-GB", {
     day: options?.twoDigitDay ? "2-digit" : "numeric",
     month: "short",
+    ...timeZoneOption,
   });
   const yearStr = d.toLocaleDateString("en-GB", {
     year: "numeric",
+    ...timeZoneOption,
   });
   const timeStr = d
     .toLocaleTimeString("en-US", {
       hour: "2-digit",
       minute: "2-digit",
       hour12: true,
+      ...timeZoneOption,
     })
     .toLowerCase();
-  const tz = getTimezoneShortLabel(d);
+  const tz = getTimezoneShortLabel(d, useLocalTz);
   const fullDate = `${dateStr} ${yearStr}`;
 
   return {
@@ -301,13 +315,15 @@ const formatEstimatedDeliveryDate = (raw?: string | null): string => {
     day: "numeric",
     month: "short",
     year: "numeric",
+    timeZone: "UTC",
   });
 };
 
 const getStageTimestamp = (
   stageIndex: number,
   history: TrackingHistoryEvent[],
-  isDelhivery: boolean = false
+  isDelhivery: boolean = false,
+  useLocalTz: boolean = true
 ): FormattedTimestamp | null => {
   if (!history || history.length === 0) return null;
 
@@ -378,10 +394,13 @@ const getStageTimestamp = (
   const d = new Date(matched.occurred_at);
   if (isNaN(d.getTime()) || d.getFullYear() <= 1970) return null;
 
-  return formatLocalDateTime(d);
+  return formatLocalDateTime(d, { useLocalTz });
 };
 
-const formatGroupTimestamp = (d: Date): FormattedTimestamp => formatLocalDateTime(d);
+const formatGroupTimestamp = (
+  d: Date,
+  useLocalTz: boolean = true
+): FormattedTimestamp => formatLocalDateTime(d, { useLocalTz });
 
 const STAGES = [
   { label: "Shipment Created", key: "created" },
@@ -480,10 +499,12 @@ export default function TrackResult({
   const trackingId = rawTrackingId ? rawTrackingId.trim() : null;
 
   const [data, setData] = useState<TrackingData | null>(initialData);
-  const [localTimezoneLabel, setLocalTimezoneLabel] = useState<string>("local time");
+  const [hasMounted, setHasMounted] = useState(false);
+  const [localTimezoneLabel, setLocalTimezoneLabel] = useState<string>("IST, Asia/Kolkata");
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
+    setHasMounted(true);
     setLocalTimezoneLabel(getLocalTimezoneDisplay());
   }, []);
   const [error, setError] = useState<string>(() => {
@@ -1140,8 +1161,8 @@ export default function TrackResult({
                 // Milestone header timestamp
                 const stageTimestamp =
                   stageEvents.length > 0
-                    ? formatGroupTimestamp(stageEvents[0].last_occurred_at)
-                    : getStageTimestamp(i, data.history, isDelhivery);
+                    ? formatGroupTimestamp(stageEvents[0].last_occurred_at, hasMounted)
+                    : getStageTimestamp(i, data.history, isDelhivery, hasMounted);
 
                 // Values for Current Stage Always-Visible Summary Card
                 const latestSummaryStatus =
@@ -1160,7 +1181,7 @@ export default function TrackResult({
 
                 const latestSummaryTimestamp =
                   stageEvents[0]?.last_occurred_at
-                    ? formatGroupTimestamp(stageEvents[0].last_occurred_at)
+                    ? formatGroupTimestamp(stageEvents[0].last_occurred_at, hasMounted)
                     : stageTimestamp;
 
                 const latestSummaryNote = (() => {
@@ -1520,7 +1541,7 @@ export default function TrackResult({
                                               {(() => {
                                                 const eventTs = formatLocalDateTime(
                                                   group.last_occurred_at,
-                                                  { twoDigitDay: true }
+                                                  { twoDigitDay: true, useLocalTz: hasMounted }
                                                 );
                                                 return (
                                                   <div

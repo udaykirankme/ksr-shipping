@@ -555,7 +555,7 @@ function resolveScanTimeZone(
   // United States hubs & cities
   if (
     looksExplicitlyUS ||
-    /\b(?:cincinnati|memphis|louisville|indianapolis|chesterfield|new york|newark|los angeles|chicago|miami|atlanta|houston|dallas|san francisco|seattle|boston|philadelphia|phoenix|denver|detroit|jfk|ewr|cvg|ord|dfw|lax|sfo|iah)\b/i.test(
+    /\b(?:cincinnati|memphis|louisville|indianapolis|chesterfield|anchorage|honolulu|new york|newark|los angeles|chicago|miami|atlanta|houston|dallas|fort worth|austin|san antonio|san francisco|oakland|san diego|san jose|sacramento|seattle|portland|las vegas|boston|philadelphia|phoenix|denver|salt lake|albuquerque|detroit|columbus|charlotte|nashville|minneapolis|st\.?\s*louis|kansas city|milwaukee|new orleans|orlando|tampa|baltimore|raleigh|pittsburgh|cleveland|oklahoma|jfk|ewr|cvg|ord|dfw|lax|sfo|iah|sdf|anc|mia|atl)\b/i.test(
       loc,
     )
   ) {
@@ -605,16 +605,16 @@ function resolveScanTimeZone(
 
   // Asia-Pacific hubs
   if (/\bsingapore\b|[-,\s]sg\b/i.test(loc)) return 'Asia/Singapore';
-  if (/\bhong kong\b|[-,\s]hk\b/i.test(loc)) return 'Asia/Hong_Kong';
+  if (/\b(?:hong kong|chek lap kok)\b|[-,\s]hk\b/i.test(loc)) return 'Asia/Hong_Kong';
   if (/\b(?:china|shanghai|shenzhen|guangzhou|beijing|hangzhou)\b|[-,\s]cn\b/i.test(loc)) return 'Asia/Shanghai';
   if (/\b(?:taiwan|taipei|taoyuan)\b|[-,\s]tw\b/i.test(loc)) return 'Asia/Taipei';
   if (/\b(?:japan|tokyo|narita|haneda|osaka|kansai)\b|[-,\s]jp\b/i.test(loc)) return 'Asia/Tokyo';
   if (/\b(?:korea|seoul|incheon)\b|[-,\s]kr\b/i.test(loc)) return 'Asia/Seoul';
-  if (/\b(?:malaysia|kuala lumpur|sepang|penang)\b|[-,\s]my\b/i.test(loc)) return 'Asia/Kuala_Lumpur';
+  if (/\b(?:malaysia|kuala lumpur|sepang|penang|subang|senai)\b|[-,\s]my\b/i.test(loc)) return 'Asia/Kuala_Lumpur';
   if (/\b(?:thailand|bangkok)\b|[-,\s]th\b/i.test(loc)) return 'Asia/Bangkok';
 
   // Europe
-  if (/\b(?:germany|leipzig|frankfurt|cologne|koeln|munich|berlin|hamburg)\b|[-,\s]de\b/i.test(loc)) return 'Europe/Berlin';
+  if (/\b(?:germany|leipzig|frankfurt|cologne|koeln|köln|munich|berlin|hamburg)\b|[-,\s]de\b/i.test(loc)) return 'Europe/Berlin';
   if (/\b(?:netherlands|amsterdam|schiphol|rotterdam)\b|[-,\s]nl\b/i.test(loc)) return 'Europe/Amsterdam';
   if (/\b(?:france|paris|roissy|charles de gaulle|lyon)\b|[-,\s]fr\b/i.test(loc)) return 'Europe/Paris';
   if (/\b(?:belgium|brussels|liege|antwerp)\b|[-,\s]be\b/i.test(loc)) return 'Europe/Brussels';
