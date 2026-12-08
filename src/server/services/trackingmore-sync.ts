@@ -30,7 +30,13 @@ export interface TrackingMoreSyncResult {
   last_scan_at: Date | null;
 }
 
-const IST_DOUBLE_OFFSET_MS = 330 * 60 * 1000; // +05:30 shift previously applied onto UTC-tagged IST scans
+const FIFTEEN_MINUTES_MS = 15 * 60 * 1000;
+const MAX_TZ_SHIFT_REPAIR_MS = 14 * 60 * 60 * 1000; // Covers all real UTC offset differences (-12h to +14h)
+
+function isTimezoneShiftDiff(aMs: number, bMs: number): boolean {
+  const diffMs = Math.abs(aMs - bMs);
+  return diffMs > 0 && diffMs <= MAX_TZ_SHIFT_REPAIR_MS && diffMs % FIFTEEN_MINUTES_MS === 0;
+}
 
 function isSameLocationAndNote(
   existing: { location: string | null; note: string | null },
@@ -213,9 +219,11 @@ export async function applyTrackingMoreUpdate(
 
       const currentHistory = [...freshShipment.history];
       const matchedExistingIds = new Set<string>();
+      const unmatchedCheckpoints: typeof normalized.checkpoints = [];
       let newEventsInserted = 0;
       let repairedEvents = 0;
 
+      // Pass 1: match exact timestamp + location + note checkpoints first so shifted rows never collide
       for (const cp of normalized.checkpoints) {
         const exactMatch = currentHistory.find(
           (existing) => !matchedExistingIds.has(existing.id) && isSameTrackingMoreCheckpoint(existing, cp)
@@ -234,16 +242,18 @@ export async function applyTrackingMoreUpdate(
             exactMatch.note = cp.note;
             repairedEvents++;
           }
-          continue;
+        } else {
+          unmatchedCheckpoints.push(cp);
         }
+      }
 
-        const shiftedMatch = currentHistory.find(
-          (existing) =>
-            !matchedExistingIds.has(existing.id) &&
-            !existing.updated_by &&
-            Math.abs(existing.occurred_at.getTime() - cp.occurred_at.getTime()) === IST_DOUBLE_OFFSET_MS &&
-            isSameLocationAndNote(existing, cp)
-        );
+      // Pass 2: repair previously mis-offset timestamps (exact 15-min multiple within +/-14h) or create new rows
+      for (const cp of unmatchedCheckpoints) {
+        const shiftedMatch = currentHistory.find((existing) => {
+          if (matchedExistingIds.has(existing.id) || existing.updated_by) return false;
+          if (!isTimezoneShiftDiff(existing.occurred_at.getTime(), cp.occurred_at.getTime())) return false;
+          return isSameLocationAndNote(existing, cp);
+        });
         if (shiftedMatch) {
           matchedExistingIds.add(shiftedMatch.id);
           await tx.shipmentStatusHistory.update({
@@ -370,7 +380,7 @@ export async function applyTrackingMoreUpdate(
         freshShipment.delivered_at &&
         repairedEvents > 0 &&
         normalized.delivery_date &&
-        Math.abs(freshShipment.delivered_at.getTime() - normalized.delivery_date.getTime()) === IST_DOUBLE_OFFSET_MS
+        isTimezoneShiftDiff(freshShipment.delivered_at.getTime(), normalized.delivery_date.getTime())
       ) {
         updateData.delivered_at = normalized.delivery_date;
         hasMeaningfulChange = true;

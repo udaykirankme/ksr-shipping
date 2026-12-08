@@ -218,10 +218,22 @@ const getRawTimezoneShortLabel = (d: Date = new Date()): string => {
 };
 
 const getTimezoneShortLabel = (d: Date = new Date()): string => {
+  try {
+    const ianaTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (ianaTz === "Asia/Kolkata" || ianaTz === "Asia/Calcutta") {
+      return "IST";
+    }
+  } catch {
+    // Ignore timezone resolution errors
+  }
+
   const raw = getRawTimezoneShortLabel(d);
   if (!raw) return "";
-  if (/^(?:GMT|UTC)[+-]\d+(?::\d{2})?$/i.test(raw)) {
+  if (/^(?:GMT|UTC)(?:[+-]0(?::00)?)?$/i.test(raw)) {
     return "GMT";
+  }
+  if (/^GMT\+5:30$/i.test(raw)) {
+    return "IST";
   }
   return raw;
 };
@@ -1383,7 +1395,7 @@ export default function TrackResult({
                                 <span className="text-[10px] sm:text-xs text-gray-500 font-medium" suppressHydrationWarning>
                                   {latestSummaryTimestamp.time}
                                   {latestSummaryTimestamp.tz ? (
-                                    <>{" "}<span className="font-bold text-gray-400">{latestSummaryTimestamp.tz}</span></>
+                                    <>{" "}<span className="font-bold text-gray-400" suppressHydrationWarning>{latestSummaryTimestamp.tz}</span></>
                                   ) : null}
                                 </span>
                               </div>
@@ -1519,7 +1531,7 @@ export default function TrackResult({
                                                     <span className="text-gray-400">•</span>
                                                     <span>{eventTs.time}</span>
                                                     {eventTs.tz ? (
-                                                      <span className="text-[8.5px] text-gray-400 font-bold uppercase">
+                                                      <span className="text-[8.5px] text-gray-400 font-bold uppercase" suppressHydrationWarning>
                                                         {eventTs.tz}
                                                       </span>
                                                     ) : null}

@@ -482,29 +482,222 @@ function isInternationalShipment(shipmentType?: string | null): boolean {
   return (shipmentType || '').trim().toLowerCase() === 'international';
 }
 
+function getTimeZoneOffsetMs(utcMs: number, timeZone: string): number {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).formatToParts(new Date(utcMs));
+
+  const map: Record<string, number> = {};
+  for (const part of parts) {
+    if (part.type !== 'literal') {
+      map[part.type] = Number(part.value);
+    }
+  }
+  const hour = map.hour === 24 ? 0 : map.hour;
+  const asUtcMs = Date.UTC(map.year, map.month - 1, map.day, hour, map.minute, map.second);
+  return asUtcMs - utcMs;
+}
+
+function zonedWallClockToUtcDate(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+  timeZone: string,
+): Date {
+  const wallMs = Date.UTC(year, month - 1, day, hour, minute, second);
+  const offset1 = getTimeZoneOffsetMs(wallMs, timeZone);
+  const guessMs = wallMs - offset1;
+  const offset2 = getTimeZoneOffsetMs(guessMs, timeZone);
+  return new Date(wallMs - offset2);
+}
+
+/**
+ * Infers the IANA timezone of a carrier scan location so wall-clock timestamps
+ * returned by TrackingMore without an offset (or tagged with dummy Z / +00:00)
+ * are converted accurately into UTC instants.
+ */
+function resolveScanTimeZone(
+  locationText?: string | null,
+  isInternational: boolean = false,
+): string {
+  if (!isInternational) {
+    return 'Asia/Kolkata';
+  }
+
+  const loc = (locationText || '').trim().toLowerCase();
+  if (!loc) {
+    return 'UTC';
+  }
+
+  const looksExplicitlyUS =
+    /(?:\busa\b|\bunited states\b|\bindiana\b|\bindianapolis\b|[-,\s]us\b)/i.test(loc);
+
+  // India origins & gateways (e.g. "HYDERABAD-IN", "BANGALORE-INDIA", "MUMBAI, IN")
+  if (
+    /\bindia\b|\b(?:hyderabad|secunderabad|bangalore|bengaluru|mumbai|bombay|new delhi|delhi|chennai|madras|kolkata|calcutta|pune|ahmedabad|surat|jaipur|kochi|cochin|visakhapatnam|vijayawada|tirupati|sikar|gurugram|gurgaon|noida|faridabad|ghaziabad|lucknow|kanpur|indore|bhopal|nagpur|nashik|vadodara|rajkot|chandigarh|coimbatore|madurai|trichy|trivandrum|thiruvananthapuram|mangalore|mysore|bhubaneswar|patna|ranchi|raipur|guwahati|ludhiana|amritsar|hyd|blr|bom|del|maa|ccu)\b/i.test(
+      loc,
+    ) ||
+    (!looksExplicitlyUS && /(?:^|[-,\s])in\b/i.test(loc))
+  ) {
+    return 'Asia/Kolkata';
+  }
+
+  // United States hubs & cities
+  if (
+    looksExplicitlyUS ||
+    /\b(?:cincinnati|memphis|louisville|indianapolis|chesterfield|new york|newark|los angeles|chicago|miami|atlanta|houston|dallas|san francisco|seattle|boston|philadelphia|phoenix|denver|detroit|jfk|ewr|cvg|ord|dfw|lax|sfo|iah)\b/i.test(
+      loc,
+    )
+  ) {
+    if (/\b(?:honolulu|hawaii)\b|[-,\s]hi\b/i.test(loc)) return 'Pacific/Honolulu';
+    if (/\b(?:anchorage|alaska)\b|[-,\s]ak\b/i.test(loc)) return 'America/Anchorage';
+    if (
+      /\b(?:los angeles|lax|ontario|san francisco|sfo|oakland|san diego|san jose|sacramento|seattle|tacoma|portland|las vegas|reno|california|washington|oregon|nevada)\b|[-,\s](?:ca|wa|or|nv)\b/i.test(
+        loc,
+      )
+    ) {
+      return 'America/Los_Angeles';
+    }
+    if (/\b(?:phoenix|tucson|mesa|arizona)\b|[-,\s]az\b/i.test(loc)) return 'America/Phoenix';
+    if (
+      /\b(?:denver|salt lake|albuquerque|boise|colorado|utah|new mexico)\b|[-,\s](?:co|ut|nm|wy|mt)\b/i.test(
+        loc,
+      )
+    ) {
+      return 'America/Denver';
+    }
+    if (
+      /\b(?:memphis|chicago|ord|dallas|dfw|fort worth|houston|iah|austin|san antonio|minneapolis|st\.?\s*louis|chesterfield|kansas city|milwaukee|nashville|new orleans|omaha|tulsa|oklahoma|texas|illinois|tennessee|missouri|minnesota|wisconsin|alabama|louisiana)\b|[-,\s](?:tx|il|tn|mo|mn|wi|al|la|ia|ks|ok|ar|ne|ms)\b/i.test(
+        loc,
+      )
+    ) {
+      return 'America/Chicago';
+    }
+    return 'America/New_York';
+  }
+
+  // United Kingdom
+  if (
+    /\b(?:uk|u\.k\.|united kingdom|great britain|england|scotland|wales|london|heathrow|gatwick|stansted|east midlands|birmingham|manchester|glasgow|edinburgh|leeds|bristol|liverpool|coventry|luton)\b|[-,\s](?:gb|uk)\b/i.test(
+      loc,
+    )
+  ) {
+    return 'Europe/London';
+  }
+
+  // Middle East transit & destination hubs
+  if (/\b(?:uae|united arab emirates|dubai|abu dhabi|sharjah|ajman)\b|[-,\s]ae\b/i.test(loc)) return 'Asia/Dubai';
+  if (/\b(?:saudi arabia|riyadh|jeddah|dammam|dhahran)\b|[-,\s]sa\b/i.test(loc)) return 'Asia/Riyadh';
+  if (/\b(?:qatar|doha)\b|[-,\s]qa\b/i.test(loc)) return 'Asia/Qatar';
+  if (/\b(?:bahrain|manama|muharraq)\b|[-,\s]bh\b/i.test(loc)) return 'Asia/Bahrain';
+  if (/\b(?:kuwait)\b|[-,\s]kw\b/i.test(loc)) return 'Asia/Kuwait';
+  if (/\b(?:oman|muscat)\b|[-,\s]om\b/i.test(loc)) return 'Asia/Muscat';
+
+  // Asia-Pacific hubs
+  if (/\bsingapore\b|[-,\s]sg\b/i.test(loc)) return 'Asia/Singapore';
+  if (/\bhong kong\b|[-,\s]hk\b/i.test(loc)) return 'Asia/Hong_Kong';
+  if (/\b(?:china|shanghai|shenzhen|guangzhou|beijing|hangzhou)\b|[-,\s]cn\b/i.test(loc)) return 'Asia/Shanghai';
+  if (/\b(?:taiwan|taipei|taoyuan)\b|[-,\s]tw\b/i.test(loc)) return 'Asia/Taipei';
+  if (/\b(?:japan|tokyo|narita|haneda|osaka|kansai)\b|[-,\s]jp\b/i.test(loc)) return 'Asia/Tokyo';
+  if (/\b(?:korea|seoul|incheon)\b|[-,\s]kr\b/i.test(loc)) return 'Asia/Seoul';
+  if (/\b(?:malaysia|kuala lumpur|sepang|penang)\b|[-,\s]my\b/i.test(loc)) return 'Asia/Kuala_Lumpur';
+  if (/\b(?:thailand|bangkok)\b|[-,\s]th\b/i.test(loc)) return 'Asia/Bangkok';
+
+  // Europe
+  if (/\b(?:germany|leipzig|frankfurt|cologne|koeln|munich|berlin|hamburg)\b|[-,\s]de\b/i.test(loc)) return 'Europe/Berlin';
+  if (/\b(?:netherlands|amsterdam|schiphol|rotterdam)\b|[-,\s]nl\b/i.test(loc)) return 'Europe/Amsterdam';
+  if (/\b(?:france|paris|roissy|charles de gaulle|lyon)\b|[-,\s]fr\b/i.test(loc)) return 'Europe/Paris';
+  if (/\b(?:belgium|brussels|liege|antwerp)\b|[-,\s]be\b/i.test(loc)) return 'Europe/Brussels';
+  if (/\b(?:italy|milan|malpensa|rome|bologna)\b|[-,\s]it\b/i.test(loc)) return 'Europe/Rome';
+  if (/\b(?:spain|madrid|barcelona|valencia)\b|[-,\s]es\b/i.test(loc)) return 'Europe/Madrid';
+  if (/\b(?:ireland|dublin|shannon|cork)\b|[-,\s]ie\b/i.test(loc)) return 'Europe/Dublin';
+  if (/\b(?:switzerland|zurich|basel|geneva)\b|[-,\s]ch\b/i.test(loc)) return 'Europe/Zurich';
+
+  // Canada (checked after US so CA/Ontario with US marker stay US)
+  if (/\b(?:vancouver|richmond, bc|victoria, bc)\b/i.test(loc)) return 'America/Vancouver';
+  if (/\b(?:calgary|edmonton|winnipeg)\b/i.test(loc)) return 'America/Edmonton';
+  if (/\b(?:canada|toronto|mississauga|brampton|markham|hamilton|ottawa|montreal|mirabel|quebec|ontario)\b|[-,\s]ca\b/i.test(loc)) {
+    return 'America/Toronto';
+  }
+
+  // Australia & New Zealand
+  if (/\bperth\b/i.test(loc)) return 'Australia/Perth';
+  if (/\b(?:brisbane|gold coast)\b/i.test(loc)) return 'Australia/Brisbane';
+  if (/\badelaide\b/i.test(loc)) return 'Australia/Adelaide';
+  if (/\b(?:australia|sydney|melbourne|canberra|hobart)\b|[-,\s]au\b/i.test(loc)) return 'Australia/Sydney';
+  if (/\b(?:new zealand|auckland|wellington|christchurch)\b|[-,\s]nz\b/i.test(loc)) return 'Pacific/Auckland';
+
+  return 'UTC';
+}
+
 function parseEventTimestamp(
   rawDate: string | null | undefined,
-  shipmentType?: string | null
+  shipmentType?: string | null,
+  locationText?: string | null,
 ): Date | null {
   if (!rawDate) return null;
-  let ts = String(rawDate).trim();
+  const ts = String(rawDate).trim();
   if (!ts) return null;
 
   const isInternational = isInternationalShipment(shipmentType);
-  const fallbackOffset = isInternational ? 'Z' : '+05:30';
+  const normalizedSep = ts.includes(' ') && !ts.includes('T') ? ts.replace(' ', 'T') : ts;
 
-  if (/^\d{4}-\d{2}-\d{2}$/.test(ts)) {
-    ts = `${ts}T00:00:00${fallbackOffset}`;
-  } else if (!/(?:[zZ]|[+-]\d{2}(?::?\d{2})?)$/.test(ts)) {
-    const normalizedSep = ts.includes(' ') && !ts.includes('T') ? ts.replace(' ', 'T') : ts;
-    ts = `${normalizedSep}${fallbackOffset}`;
-  } else if (!isInternational && /(?:[zZ]|[+-]00(?::?00)?)$/.test(ts)) {
-    // TrackingMore V5 attaches Z / +00:00 onto offset-less IST scans for Domestic shipments
-    const normalizedSep = ts.includes(' ') && !ts.includes('T') ? ts.replace(' ', 'T') : ts;
-    ts = normalizedSep.replace(/(?:[zZ]|[+-]00(?::?00)?)$/, '+05:30');
+  // Check if string carries a genuine non-UTC offset (e.g. +05:30, -05:00, +0100)
+  const hasAnyOffset = /(?:[zZ]|[+-]\d{2}(?::?\d{2})?)$/.test(normalizedSep);
+  const hasZeroOffset = /(?:[zZ]|[+-]00(?::?00)?)$/.test(normalizedSep);
+
+  if (hasAnyOffset && !hasZeroOffset) {
+    const parsedExplicit = new Date(normalizedSep);
+    if (isNaN(parsedExplicit.getTime()) || parsedExplicit.getFullYear() <= 1970) {
+      return null;
+    }
+    return parsedExplicit;
   }
 
-  const parsed = new Date(ts);
+  // TrackingMore V5 omits offsets or attaches dummy Z / +00:00 onto local facility wall-clock times.
+  const stripped = normalizedSep.replace(/(?:[zZ]|[+-]00(?::?00)?)$/, '');
+  const partsMatch = stripped.match(
+    /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?)?$/
+  );
+
+  if (partsMatch) {
+    const year = Number(partsMatch[1]);
+    const month = Number(partsMatch[2]);
+    const day = Number(partsMatch[3]);
+    const hour = partsMatch[4] ? Number(partsMatch[4]) : 0;
+    const minute = partsMatch[5] ? Number(partsMatch[5]) : 0;
+    const second = partsMatch[6] ? Number(partsMatch[6]) : 0;
+
+    if (year <= 1970 || month < 1 || month > 12 || day < 1 || day > 31) {
+      return null;
+    }
+
+    const timeZone = resolveScanTimeZone(locationText, isInternational);
+    if (timeZone === 'UTC') {
+      const parsedUtc = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+      return isNaN(parsedUtc.getTime()) ? null : parsedUtc;
+    }
+    try {
+      const zoned = zonedWallClockToUtcDate(year, month, day, hour, minute, second, timeZone);
+      if (!isNaN(zoned.getTime()) && zoned.getFullYear() > 1970) {
+        return zoned;
+      }
+    } catch {
+      // Fallback below if Intl timeZone lookup fails
+    }
+  }
+
+  const parsed = new Date(normalizedSep);
   if (isNaN(parsed.getTime()) || parsed.getFullYear() <= 1970) {
     return null;
   }
@@ -545,7 +738,8 @@ export function normalizeTrackingMorePayload(
   for (const cp of rawEvents) {
     if (!cp || typeof cp !== 'object') continue;
 
-    const occurredAt = parseEventTimestamp(cp.event_date, shipmentType);
+    const locationHint = [cp.location, cp.city, cp.state].filter(Boolean).join(', ');
+    const occurredAt = parseEventTimestamp(cp.event_date, shipmentType, locationHint);
     if (!occurredAt) continue;
 
     const rawDetail =
@@ -597,7 +791,11 @@ export function normalizeTrackingMorePayload(
     : latestCheckpoint?.status || 'Shipment Created';
   const overallStatus = rawOverallStatus === 'Pickup Requested' ? 'Shipment Created' : rawOverallStatus;
 
-  const deliveryDate = parseEventTimestamp(item.delivery_date, shipmentType);
+  const deliveryDate = parseEventTimestamp(
+    item.delivery_date,
+    shipmentType,
+    latestCheckpoint?.location,
+  );
   const currentLocation = latestCheckpoint?.location || '';
   const estimatedDelivery = extractTrackingMoreEdd(item);
 
