@@ -602,7 +602,15 @@ router.post(['/trackingmore', '/trackingmore/'], async (req: Request & { rawBody
 
       const shipment = await prisma.shipment.findUnique({
         where: { official_tracking_id: trackingNumber },
-        select: { id: true, service: true, shipment_type: true },
+        select: {
+          id: true,
+          service: true,
+          shipment_type: true,
+          receiver_city: true,
+          receiver_state: true,
+          receiver_country: true,
+          destination: true,
+        },
       });
 
       if (!shipment) {
@@ -623,7 +631,13 @@ router.post(['/trackingmore', '/trackingmore/'], async (req: Request & { rawBody
         item,
         trackingNumber,
         courierCode,
-        shipment.shipment_type
+        shipment.shipment_type,
+        {
+          receiverCity: shipment.receiver_city,
+          receiverState: shipment.receiver_state,
+          receiverCountry: shipment.receiver_country,
+          destination: shipment.destination,
+        },
       );
       await applyTrackingMoreUpdate(shipment.id, normalized);
       processedCount++;

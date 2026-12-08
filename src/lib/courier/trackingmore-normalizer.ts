@@ -521,129 +521,235 @@ function zonedWallClockToUtcDate(
   return new Date(wallMs - offset2);
 }
 
+export interface TrackingMorePackageContext {
+  receiverCity?: string | null;
+  receiverState?: string | null;
+  receiverCountry?: string | null;
+  destination?: string | null;
+}
+
+interface ScanTimeZoneResolution {
+  timeZone: string | null;
+  country: 'IN' | 'US' | 'OTHER' | null;
+  isTransitRelay?: boolean;
+}
+
+function resolveUsStateTimeZone(loc: string): string | null {
+  // Check Alaska & Hawaii first
+  if (/\bhawaii\b|(?:,\s*|\s+)hi(?=$|[-,\s])/i.test(loc)) return 'Pacific/Honolulu';
+  if (/\balaska\b|(?:,\s*|\s+)ak(?=$|[-,\s])/i.test(loc)) return 'America/Anchorage';
+
+  // Pacific Time (CA, NV, OR, WA — guard against Washington DC)
+  if (
+    /\b(?:california|oregon|nevada)\b|\bwashington(?!\s*,?\s*d\.?\s*c\.?)\b|(?:,\s*|\s+)(?:ca|nv|or|wa)(?=$|[-,\s])/i.test(
+      loc,
+    )
+  ) {
+    return 'America/Los_Angeles';
+  }
+
+  // Arizona (no DST)
+  if (/\barizona\b|(?:,\s*|\s+)az(?=$|[-,\s])/i.test(loc)) return 'America/Phoenix';
+
+  // Mountain Time (CO, ID, MT, NM, UT, WY)
+  if (
+    /\b(?:colorado|idaho|montana|new mexico|utah|wyoming)\b|(?:,\s*|\s+)(?:co|id|mt|nm|ut|wy)(?=$|[-,\s])/i.test(
+      loc,
+    )
+  ) {
+    return 'America/Denver';
+  }
+
+  // Central Time (AL, AR, IA, IL, KS, LA, MN, MO, MS, NE, ND, OK, SD, TN, TX, WI)
+  if (
+    /\b(?:alabama|arkansas|illinois|iowa|kansas|louisiana|minnesota|missouri|mississippi|nebraska|north dakota|oklahoma|south dakota|tennessee|texas|wisconsin)\b|(?:,\s*|\s+)(?:al|ar|il|ia|ks|la|mn|mo|ms|ne|nd|ok|sd|tn|tx|wi)(?=$|[-,\s])/i.test(
+      loc,
+    )
+  ) {
+    return 'America/Chicago';
+  }
+
+  // Indiana
+  if (/\b(?:indiana|indianapolis)\b|(?:,\s*|\s+)in(?=$|[-,\s])/i.test(loc)) {
+    return 'America/Indiana/Indianapolis';
+  }
+
+  // Eastern Time (CT, DE, DC, FL, GA, KY, ME, MD, MA, MI, NH, NJ, NY, NC, OH, PA, RI, SC, VT, VA, WV)
+  if (
+    /\b(?:connecticut|delaware|district of columbia|florida|georgia|kentucky|maine|maryland|massachusetts|michigan|new hampshire|new jersey|new york|north carolina|ohio|pennsylvania|rhode island|south carolina|vermont|virginia|west virginia)\b|(?:,\s*|\s+)(?:ct|de|dc|fl|ga|ky|me|md|ma|mi|nh|nj|ny|nc|oh|pa|ri|sc|vt|va|wv)(?=$|[-,\s])/i.test(
+      loc,
+    )
+  ) {
+    return 'America/New_York';
+  }
+
+  return null;
+}
+
 /**
  * Infers the IANA timezone of a carrier scan location so wall-clock timestamps
  * returned by TrackingMore without an offset (or tagged with dummy Z / +00:00)
  * are converted accurately into UTC instants.
  */
-function resolveScanTimeZone(
+function resolveScanTimeZoneDetails(
   locationText?: string | null,
   isInternational: boolean = false,
-): string {
+): ScanTimeZoneResolution {
   if (!isInternational) {
-    return 'Asia/Kolkata';
+    return { timeZone: 'Asia/Kolkata', country: 'IN' };
   }
 
   const loc = (locationText || '').trim().toLowerCase();
   if (!loc) {
-    return 'UTC';
+    return { timeZone: null, country: null };
   }
 
   const looksExplicitlyUS =
     /(?:\busa\b|\bunited states\b|\bindiana\b|\bindianapolis\b|[-,\s]us\b)/i.test(loc);
 
-  // India origins & gateways (e.g. "HYDERABAD-IN", "BANGALORE-INDIA", "MUMBAI, IN")
+  // India origins & gateways (e.g. "HYDERABAD-IN", "BANGALORE-INDIA", "IN", "Hyderabad IN")
   if (
     /\bindia\b|\b(?:hyderabad|secunderabad|bangalore|bengaluru|mumbai|bombay|new delhi|delhi|chennai|madras|kolkata|calcutta|pune|ahmedabad|surat|jaipur|kochi|cochin|visakhapatnam|vijayawada|tirupati|sikar|gurugram|gurgaon|noida|faridabad|ghaziabad|lucknow|kanpur|indore|bhopal|nagpur|nashik|vadodara|rajkot|chandigarh|coimbatore|madurai|trichy|trivandrum|thiruvananthapuram|mangalore|mysore|bhubaneswar|patna|ranchi|raipur|guwahati|ludhiana|amritsar|hyd|blr|bom|del|maa|ccu)\b/i.test(
       loc,
     ) ||
-    (!looksExplicitlyUS && /(?:^|[-,\s])in\b/i.test(loc))
+    (!looksExplicitlyUS &&
+      !/(?:bloomington|fort wayne|south bend|evansville|lafayette|terre haute|gary|carmel|fishers)[,\s-]+in\b/i.test(
+        loc,
+      ) &&
+      /(?:^|[-,\s])in\b/i.test(loc))
   ) {
-    return 'Asia/Kolkata';
+    return { timeZone: 'Asia/Kolkata', country: 'IN' };
   }
 
-  // United States hubs & cities
+  // Foreign non-US hyphenated / explicit country hubs (checked before US comma-state codes)
+  if (!looksExplicitlyUS) {
+    // UK (guard "london, on" Canada if -ca is absent vs UK cities)
+    if (
+      /\b(?:uk|u\.k\.|united kingdom|great britain|england|scotland|wales|heathrow|gatwick|stansted|east midlands|birmingham|manchester|glasgow|edinburgh|leeds|bristol|liverpool|coventry|luton|worcester park)\b|[-,\s](?:gb|uk)\b/i.test(
+        loc,
+      ) ||
+      (/\blondon\b/i.test(loc) && !/(?:\bcanada\b|\bontario\b|[-,\s](?:ca|on)\b)/i.test(loc))
+    ) {
+      return { timeZone: 'Europe/London', country: 'OTHER' };
+    }
+
+    // Middle East transit & destination hubs
+    if (/\b(?:uae|united arab emirates|dubai|abu dhabi|sharjah|ajman)\b|[-,\s]ae\b/i.test(loc)) {
+      return { timeZone: 'Asia/Dubai', country: 'OTHER' };
+    }
+    if (/\b(?:saudi arabia|riyadh|jeddah|dammam|dhahran)\b|[-,\s]sa\b/i.test(loc)) {
+      return { timeZone: 'Asia/Riyadh', country: 'OTHER' };
+    }
+    if (/\b(?:qatar|doha)\b|[-,\s]qa\b/i.test(loc)) return { timeZone: 'Asia/Qatar', country: 'OTHER' };
+    if (/\b(?:bahrain|manama|muharraq)\b|[-,\s]bh\b/i.test(loc)) return { timeZone: 'Asia/Bahrain', country: 'OTHER' };
+    if (/\bkuwait\b|[-,\s]kw\b/i.test(loc)) return { timeZone: 'Asia/Kuwait', country: 'OTHER' };
+    if (/\b(?:oman|muscat)\b|[-,\s]om\b/i.test(loc)) return { timeZone: 'Asia/Muscat', country: 'OTHER' };
+
+    // Asia-Pacific hubs
+    if (/\bsingapore\b|[-,\s]sg\b/i.test(loc)) return { timeZone: 'Asia/Singapore', country: 'OTHER' };
+    if (/\b(?:hong kong|chek lap kok)\b|[-,\s]hk\b/i.test(loc)) return { timeZone: 'Asia/Hong_Kong', country: 'OTHER' };
+    if (/\b(?:china|shanghai|shenzhen|guangzhou|beijing|hangzhou)\b|[-,\s]cn\b/i.test(loc)) return { timeZone: 'Asia/Shanghai', country: 'OTHER' };
+    if (/\b(?:taiwan|taipei|taoyuan)\b|[-,\s]tw\b/i.test(loc)) return { timeZone: 'Asia/Taipei', country: 'OTHER' };
+    if (/\b(?:japan|tokyo|narita|haneda|osaka|kansai|utsunomiyashi|utsunomiya)\b|[-,\s]jp\b/i.test(loc)) {
+      return { timeZone: 'Asia/Tokyo', country: 'OTHER' };
+    }
+    if (/\b(?:korea|seoul|incheon)\b|[-,\s]kr\b/i.test(loc)) return { timeZone: 'Asia/Seoul', country: 'OTHER' };
+    if (/\b(?:malaysia|kuala lumpur|sepang|penang|subang|senai)\b|[-,\s]my\b/i.test(loc)) {
+      return { timeZone: 'Asia/Kuala_Lumpur', country: 'OTHER' };
+    }
+    if (/\b(?:thailand|bangkok)\b|[-,\s]th\b/i.test(loc)) return { timeZone: 'Asia/Bangkok', country: 'OTHER' };
+
+    // Europe (notice Delaware uses ", DE" so hyphen "-de" or "germany"/city catches Germany cleanly)
+    if (/\b(?:germany|leipzig|frankfurt|cologne|koeln|köln|munich|berlin|hamburg)\b|-\s*de\b/i.test(loc)) {
+      return { timeZone: 'Europe/Berlin', country: 'OTHER' };
+    }
+    if (/\b(?:netherlands|amsterdam|schiphol|rotterdam)\b|-\s*nl\b/i.test(loc)) return { timeZone: 'Europe/Amsterdam', country: 'OTHER' };
+    if (/\b(?:france|paris|roissy|charles de gaulle|lyon)\b|-\s*fr\b/i.test(loc)) return { timeZone: 'Europe/Paris', country: 'OTHER' };
+    if (/\b(?:belgium|brussels|liege|antwerp)\b|-\s*be\b/i.test(loc)) return { timeZone: 'Europe/Brussels', country: 'OTHER' };
+    if (/\b(?:italy|milan|malpensa|rome|bologna)\b|-\s*it\b/i.test(loc)) return { timeZone: 'Europe/Rome', country: 'OTHER' };
+    if (/\b(?:spain|madrid|barcelona|valencia)\b|-\s*es\b/i.test(loc)) return { timeZone: 'Europe/Madrid', country: 'OTHER' };
+    if (/\b(?:ireland|dublin|shannon|cork)\b|-\s*ie\b/i.test(loc)) return { timeZone: 'Europe/Dublin', country: 'OTHER' };
+    if (/\b(?:switzerland|zurich|basel|geneva|kloten)\b|-\s*ch\b/i.test(loc)) return { timeZone: 'Europe/Zurich', country: 'OTHER' };
+
+    // Canada (require explicit Canadian province/city/country, NOT bare "Ontario, CA")
+    if (/\b(?:vancouver|richmond, bc|victoria, bc)\b/i.test(loc)) return { timeZone: 'America/Vancouver', country: 'OTHER' };
+    if (/\b(?:calgary|edmonton|winnipeg)\b/i.test(loc)) return { timeZone: 'America/Edmonton', country: 'OTHER' };
+    if (
+      /\b(?:canada|toronto|mississauga|brampton|markham|hamilton|ottawa|montreal|mirabel|quebec|scarborough)\b|-\s*ca\b/i.test(
+        loc,
+      ) ||
+      (/\bontario\b/i.test(loc) && !/,\s*ca(?=$|[-,\s])/i.test(loc))
+    ) {
+      return { timeZone: 'America/Toronto', country: 'OTHER' };
+    }
+
+    // Australia & New Zealand
+    if (/\bperth\b/i.test(loc)) return { timeZone: 'Australia/Perth', country: 'OTHER' };
+    if (/\b(?:brisbane|gold coast)\b/i.test(loc)) return { timeZone: 'Australia/Brisbane', country: 'OTHER' };
+    if (/\badelaide\b/i.test(loc)) return { timeZone: 'Australia/Adelaide', country: 'OTHER' };
+    if (/\b(?:australia|sydney|melbourne|canberra|hobart)\b|[-,\s]au\b/i.test(loc)) {
+      return { timeZone: 'Australia/Sydney', country: 'OTHER' };
+    }
+    if (/\b(?:new zealand|auckland|wellington|christchurch)\b|[-,\s]nz\b/i.test(loc)) {
+      return { timeZone: 'Pacific/Auckland', country: 'OTHER' };
+    }
+  }
+
+  // United States: explicit state codes & full state names always win over ambiguous town names
+  const explicitUsStateTz = resolveUsStateTimeZone(loc);
+  if (explicitUsStateTz) {
+    const isTransitRelay = /\bcincinnati\s+hub\b/i.test(loc);
+    return { timeZone: explicitUsStateTz, country: 'US', isTransitRelay };
+  }
+
+  // Unambiguous major US metropolitan/courier hub cities (without state code)
+  if (/\b(?:honolulu)\b/i.test(loc)) return { timeZone: 'Pacific/Honolulu', country: 'US' };
+  if (/\b(?:anchorage)\b/i.test(loc)) return { timeZone: 'America/Anchorage', country: 'US' };
   if (
-    looksExplicitlyUS ||
-    /\b(?:cincinnati|memphis|louisville|indianapolis|chesterfield|anchorage|honolulu|new york|newark|los angeles|chicago|miami|atlanta|houston|dallas|fort worth|austin|san antonio|san francisco|oakland|san diego|san jose|sacramento|seattle|portland|las vegas|boston|philadelphia|phoenix|denver|salt lake|albuquerque|detroit|columbus|charlotte|nashville|minneapolis|st\.?\s*louis|kansas city|milwaukee|new orleans|orlando|tampa|baltimore|raleigh|pittsburgh|cleveland|oklahoma|jfk|ewr|cvg|ord|dfw|lax|sfo|iah|sdf|anc|mia|atl)\b/i.test(
+    /\b(?:los angeles|lax|san francisco|sfo|oakland|san diego|sacramento|fremont|sunnyvale|milpitas|seattle|tacoma|las vegas|reno)\b/i.test(
+      loc,
+    ) ||
+    (/\bsan jose\b/i.test(loc) && !/-\s*cr\b|\bcosta rica\b/i.test(loc))
+  ) {
+    return { timeZone: 'America/Los_Angeles', country: 'US' };
+  }
+  if (/\b(?:phoenix|tucson|mesa)\b/i.test(loc)) return { timeZone: 'America/Phoenix', country: 'US' };
+  if (/\b(?:denver|salt lake|albuquerque|boise)\b/i.test(loc)) {
+    return { timeZone: 'America/Denver', country: 'US' };
+  }
+  if (
+    /\b(?:chicago|ord|franklin park|dallas|dfw|fort worth|houston|iah|sugarland|sugar land|austin|san antonio|pflugerville|aubrey|memphis|nashville|minneapolis|st\.?\s*louis|kansas city|milwaukee|new orleans|omaha|tulsa|oklahoma city|naperville)\b/i.test(
       loc,
     )
   ) {
-    if (/\b(?:honolulu|hawaii)\b|[-,\s]hi\b/i.test(loc)) return 'Pacific/Honolulu';
-    if (/\b(?:anchorage|alaska)\b|[-,\s]ak\b/i.test(loc)) return 'America/Anchorage';
-    if (
-      /\b(?:los angeles|lax|ontario|san francisco|sfo|oakland|san diego|san jose|sacramento|seattle|tacoma|portland|las vegas|reno|california|washington|oregon|nevada)\b|[-,\s](?:ca|wa|or|nv)\b/i.test(
-        loc,
-      )
-    ) {
-      return 'America/Los_Angeles';
-    }
-    if (/\b(?:phoenix|tucson|mesa|arizona)\b|[-,\s]az\b/i.test(loc)) return 'America/Phoenix';
-    if (
-      /\b(?:denver|salt lake|albuquerque|boise|colorado|utah|new mexico)\b|[-,\s](?:co|ut|nm|wy|mt)\b/i.test(
-        loc,
-      )
-    ) {
-      return 'America/Denver';
-    }
-    if (
-      /\b(?:memphis|chicago|ord|dallas|dfw|fort worth|houston|iah|austin|san antonio|minneapolis|st\.?\s*louis|chesterfield|kansas city|milwaukee|nashville|new orleans|omaha|tulsa|oklahoma|texas|illinois|tennessee|missouri|minnesota|wisconsin|alabama|louisiana)\b|[-,\s](?:tx|il|tn|mo|mn|wi|al|la|ia|ks|ok|ar|ne|ms)\b/i.test(
-        loc,
-      )
-    ) {
-      return 'America/Chicago';
-    }
-    return 'America/New_York';
+    return { timeZone: 'America/Chicago', country: 'US' };
   }
-
-  // United Kingdom
+  if (/\b(?:indianapolis)\b/i.test(loc)) {
+    return { timeZone: 'America/Indiana/Indianapolis', country: 'US' };
+  }
   if (
-    /\b(?:uk|u\.k\.|united kingdom|great britain|england|scotland|wales|london|heathrow|gatwick|stansted|east midlands|birmingham|manchester|glasgow|edinburgh|leeds|bristol|liverpool|coventry|luton)\b|[-,\s](?:gb|uk)\b/i.test(
+    /\b(?:new york|jfk|ewr|newark|jersey city|edison|piscataway|east windsor|philadelphia|boston|miami|atlanta|charlotte|raleigh|cincinnati|cvg|louisville|sdf|detroit|cleveland|pittsburgh|baltimore|tampa|orlando|wesley chapel|glen allen|brambleton|ashburn|aldie|washington,?\s*d\.?\s*c\.?)\b/i.test(
       loc,
     )
   ) {
-    return 'Europe/London';
+    const isTransitRelay = /\bcincinnati\s+hub\b/i.test(loc);
+    return { timeZone: 'America/New_York', country: 'US', isTransitRelay };
   }
 
-  // Middle East transit & destination hubs
-  if (/\b(?:uae|united arab emirates|dubai|abu dhabi|sharjah|ajman)\b|[-,\s]ae\b/i.test(loc)) return 'Asia/Dubai';
-  if (/\b(?:saudi arabia|riyadh|jeddah|dammam|dhahran)\b|[-,\s]sa\b/i.test(loc)) return 'Asia/Riyadh';
-  if (/\b(?:qatar|doha)\b|[-,\s]qa\b/i.test(loc)) return 'Asia/Qatar';
-  if (/\b(?:bahrain|manama|muharraq)\b|[-,\s]bh\b/i.test(loc)) return 'Asia/Bahrain';
-  if (/\b(?:kuwait)\b|[-,\s]kw\b/i.test(loc)) return 'Asia/Kuwait';
-  if (/\b(?:oman|muscat)\b|[-,\s]om\b/i.test(loc)) return 'Asia/Muscat';
-
-  // Asia-Pacific hubs
-  if (/\bsingapore\b|[-,\s]sg\b/i.test(loc)) return 'Asia/Singapore';
-  if (/\b(?:hong kong|chek lap kok)\b|[-,\s]hk\b/i.test(loc)) return 'Asia/Hong_Kong';
-  if (/\b(?:china|shanghai|shenzhen|guangzhou|beijing|hangzhou)\b|[-,\s]cn\b/i.test(loc)) return 'Asia/Shanghai';
-  if (/\b(?:taiwan|taipei|taoyuan)\b|[-,\s]tw\b/i.test(loc)) return 'Asia/Taipei';
-  if (/\b(?:japan|tokyo|narita|haneda|osaka|kansai)\b|[-,\s]jp\b/i.test(loc)) return 'Asia/Tokyo';
-  if (/\b(?:korea|seoul|incheon)\b|[-,\s]kr\b/i.test(loc)) return 'Asia/Seoul';
-  if (/\b(?:malaysia|kuala lumpur|sepang|penang|subang|senai)\b|[-,\s]my\b/i.test(loc)) return 'Asia/Kuala_Lumpur';
-  if (/\b(?:thailand|bangkok)\b|[-,\s]th\b/i.test(loc)) return 'Asia/Bangkok';
-
-  // Europe
-  if (/\b(?:germany|leipzig|frankfurt|cologne|koeln|köln|munich|berlin|hamburg)\b|[-,\s]de\b/i.test(loc)) return 'Europe/Berlin';
-  if (/\b(?:netherlands|amsterdam|schiphol|rotterdam)\b|[-,\s]nl\b/i.test(loc)) return 'Europe/Amsterdam';
-  if (/\b(?:france|paris|roissy|charles de gaulle|lyon)\b|[-,\s]fr\b/i.test(loc)) return 'Europe/Paris';
-  if (/\b(?:belgium|brussels|liege|antwerp)\b|[-,\s]be\b/i.test(loc)) return 'Europe/Brussels';
-  if (/\b(?:italy|milan|malpensa|rome|bologna)\b|[-,\s]it\b/i.test(loc)) return 'Europe/Rome';
-  if (/\b(?:spain|madrid|barcelona|valencia)\b|[-,\s]es\b/i.test(loc)) return 'Europe/Madrid';
-  if (/\b(?:ireland|dublin|shannon|cork)\b|[-,\s]ie\b/i.test(loc)) return 'Europe/Dublin';
-  if (/\b(?:switzerland|zurich|basel|geneva)\b|[-,\s]ch\b/i.test(loc)) return 'Europe/Zurich';
-
-  // Canada (checked after US so CA/Ontario with US marker stay US)
-  if (/\b(?:vancouver|richmond, bc|victoria, bc)\b/i.test(loc)) return 'America/Vancouver';
-  if (/\b(?:calgary|edmonton|winnipeg)\b/i.test(loc)) return 'America/Edmonton';
-  if (/\b(?:canada|toronto|mississauga|brampton|markham|hamilton|ottawa|montreal|mirabel|quebec|ontario)\b|[-,\s]ca\b/i.test(loc)) {
-    return 'America/Toronto';
+  // Generic US scan with ambiguous or bare town name (e.g. "Chesterfield-US", "Bloomington-US"):
+  // let package-level context infer the state's timezone before defaulting to America/New_York.
+  if (looksExplicitlyUS) {
+    return { timeZone: null, country: 'US' };
   }
 
-  // Australia & New Zealand
-  if (/\bperth\b/i.test(loc)) return 'Australia/Perth';
-  if (/\b(?:brisbane|gold coast)\b/i.test(loc)) return 'Australia/Brisbane';
-  if (/\badelaide\b/i.test(loc)) return 'Australia/Adelaide';
-  if (/\b(?:australia|sydney|melbourne|canberra|hobart)\b|[-,\s]au\b/i.test(loc)) return 'Australia/Sydney';
-  if (/\b(?:new zealand|auckland|wellington|christchurch)\b|[-,\s]nz\b/i.test(loc)) return 'Pacific/Auckland';
-
-  return 'UTC';
+  return { timeZone: null, country: null };
 }
 
 function parseEventTimestamp(
   rawDate: string | null | undefined,
   shipmentType?: string | null,
   locationText?: string | null,
+  overrideTimeZone?: string | null,
 ): Date | null {
   if (!rawDate) return null;
   const ts = String(rawDate).trim();
@@ -682,7 +788,11 @@ function parseEventTimestamp(
       return null;
     }
 
-    const timeZone = resolveScanTimeZone(locationText, isInternational);
+    const resolvedDetails = resolveScanTimeZoneDetails(locationText, isInternational);
+    const timeZone =
+      overrideTimeZone ||
+      resolvedDetails.timeZone ||
+      (resolvedDetails.country === 'US' ? 'America/New_York' : 'UTC');
     if (timeZone === 'UTC') {
       const parsedUtc = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
       return isNaN(parsedUtc.getTime()) ? null : parsedUtc;
@@ -724,33 +834,95 @@ export function normalizeTrackingMorePayload(
   item: TrackingMoreV5Package,
   officialTrackingId?: string | null,
   _courierCode?: string | null,
-  shipmentType?: string | null
+  shipmentType?: string | null,
+  packageContext?: TrackingMorePackageContext | null,
 ): NormalizedTrackingMorePayload {
   const trackingNumber = officialTrackingId || item.tracking_number;
   const mainStatus = (item.status || '').trim().toLowerCase();
   const mainSubStatus = (item.sub_status || '').trim();
   const latestMilestone = (item.latest_milestone || '').trim();
+  const isInternational = isInternationalShipment(shipmentType);
+
+  const receiverHintStr = [
+    packageContext?.receiverCity,
+    packageContext?.receiverState,
+    packageContext?.receiverCountry,
+    packageContext?.destination,
+  ]
+    .filter(Boolean)
+    .join(', ');
+  const receiverTzInfo = resolveScanTimeZoneDetails(receiverHintStr, isInternational);
 
   const rawEvents = Array.isArray(item.events) ? item.events : [];
+  const preparedEvents = rawEvents
+    .filter((cp): cp is TrackingMoreV5Event => Boolean(cp && typeof cp === 'object'))
+    .map((cp) => {
+      const rawDetail =
+        cp.detail ||
+        (cp as any).event_description ||
+        (cp as any).details ||
+        '';
+      const cleanDetail = stripGluedTrackingMoreFragments(
+        sanitizeTrackingMoreText(rawDetail, trackingNumber)
+      );
+      const cleanLocation = buildV5EventLocation(cp, trackingNumber);
+      const locationHint = [cp.location, cp.city, cp.state, cleanDetail]
+        .filter(Boolean)
+        .join(', ');
+      const tzInfo = resolveScanTimeZoneDetails(locationHint, isInternational);
+      return { cp, cleanDetail, cleanLocation, locationHint, tzInfo };
+    });
+
+  // Identify best non-customs-gateway local US timezone (e.g. EAST WINDSOR, NJ or BLOOMINGTON, IL)
+  // so ambiguous town names like "Chesterfield-US" inherit the shipment's actual local US timezone.
+  const localUsFacilityTz =
+    preparedEvents.find((e) => e.tzInfo.country === 'US' && e.tzInfo.timeZone && !e.tzInfo.isTransitRelay)
+      ?.tzInfo.timeZone ||
+    preparedEvents.find((e) => e.tzInfo.country === 'US' && e.tzInfo.timeZone)?.tzInfo.timeZone ||
+    (receiverTzInfo.country === 'US' ? receiverTzInfo.timeZone : null) ||
+    null;
+
   const dedupedCheckpoints: NormalizedTrackingMoreCheckpoint[] = [];
   const seenKeys = new Set<string>();
 
-  for (const cp of rawEvents) {
-    if (!cp || typeof cp !== 'object') continue;
+  for (let idx = 0; idx < preparedEvents.length; idx++) {
+    const { cp, cleanDetail, cleanLocation, locationHint, tzInfo } = preparedEvents[idx];
 
-    const locationHint = [cp.location, cp.city, cp.state].filter(Boolean).join(', ');
-    const occurredAt = parseEventTimestamp(cp.event_date, shipmentType, locationHint);
-    if (!occurredAt) continue;
+    let overrideTimeZone: string | null = null;
+    if (isInternational && !tzInfo.timeZone) {
+      if (tzInfo.country === 'US') {
+        // Find nearest unambiguous non-relay US facility event first, then any US facility, then receiver/default
+        let nearestUsTz: string | null = null;
+        let bestDist = Infinity;
+        for (let j = 0; j < preparedEvents.length; j++) {
+          const other = preparedEvents[j];
+          if (other.tzInfo.country === 'US' && other.tzInfo.timeZone && !other.tzInfo.isTransitRelay) {
+            const d = Math.abs(j - idx);
+            if (d < bestDist) {
+              bestDist = d;
+              nearestUsTz = other.tzInfo.timeZone;
+            }
+          }
+        }
+        overrideTimeZone = nearestUsTz || localUsFacilityTz || 'America/New_York';
+      } else if (
+        !cleanLocation &&
+        /\b(?:clearing\s+agency|customs\s+clearance|import\s+clearance)\b/i.test(cleanDetail)
+      ) {
+        overrideTimeZone =
+          localUsFacilityTz ||
+          receiverTzInfo.timeZone ||
+          (receiverTzInfo.country === 'US' ? 'America/New_York' : null);
+      }
+    }
 
-    const rawDetail =
-      cp.detail ||
-      (cp as any).event_description ||
-      (cp as any).details ||
-      '';
-    const cleanDetail = stripGluedTrackingMoreFragments(
-      sanitizeTrackingMoreText(rawDetail, trackingNumber)
+    const occurredAt = parseEventTimestamp(
+      cp.event_date,
+      shipmentType,
+      locationHint,
+      overrideTimeZone,
     );
-    const cleanLocation = buildV5EventLocation(cp, trackingNumber);
+    if (!occurredAt) continue;
 
     const hasOwnSignal = Boolean(
       (cp.event_status || '').trim() ||
@@ -791,10 +963,24 @@ export function normalizeTrackingMorePayload(
     : latestCheckpoint?.status || 'Shipment Created';
   const overallStatus = rawOverallStatus === 'Pickup Requested' ? 'Shipment Created' : rawOverallStatus;
 
+  const deliveryLocationHint = [
+    latestCheckpoint?.location,
+    latestCheckpoint?.note,
+    receiverHintStr,
+  ]
+    .filter(Boolean)
+    .join(', ');
+  const deliveryTzInfo = resolveScanTimeZoneDetails(deliveryLocationHint, isInternational);
+  const deliveryOverrideTz =
+    isInternational && !deliveryTzInfo.timeZone && deliveryTzInfo.country === 'US'
+      ? localUsFacilityTz || 'America/New_York'
+      : null;
+
   const deliveryDate = parseEventTimestamp(
     item.delivery_date,
     shipmentType,
-    latestCheckpoint?.location,
+    deliveryLocationHint,
+    deliveryOverrideTz,
   );
   const currentLocation = latestCheckpoint?.location || '';
   const estimatedDelivery = extractTrackingMoreEdd(item);

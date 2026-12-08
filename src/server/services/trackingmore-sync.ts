@@ -448,6 +448,10 @@ export async function syncShipmentWithTrackingMore(
       official_tracking_id: true,
       service: true,
       shipment_type: true,
+      receiver_city: true,
+      receiver_state: true,
+      receiver_country: true,
+      destination: true,
       receiver_pincode: true,
       current_status: true,
       estimated_delivery: true,
@@ -585,7 +589,13 @@ export async function syncShipmentWithTrackingMore(
     trackingItem,
     officialTrackingId,
     courierCode,
-    shipment.shipment_type
+    shipment.shipment_type,
+    {
+      receiverCity: shipment.receiver_city,
+      receiverState: shipment.receiver_state,
+      receiverCountry: shipment.receiver_country,
+      destination: shipment.destination,
+    },
   );
   return applyTrackingMoreUpdate(shipment.id, normalized);
 }
@@ -609,6 +619,10 @@ export async function registerAndSyncTrackingMore(shipmentId: string): Promise<T
         official_tracking_id: true,
         service: true,
         shipment_type: true,
+        receiver_city: true,
+        receiver_state: true,
+        receiver_country: true,
+        destination: true,
         receiver_pincode: true,
         current_status: true,
         estimated_delivery: true,
@@ -672,7 +686,13 @@ export async function registerAndSyncTrackingMore(shipmentId: string): Promise<T
       trackingItem,
       officialTrackingId,
       courierCode,
-      shipment.shipment_type
+      shipment.shipment_type,
+      {
+        receiverCity: shipment.receiver_city,
+        receiverState: shipment.receiver_state,
+        receiverCountry: shipment.receiver_country,
+        destination: shipment.destination,
+      },
     );
     return await applyTrackingMoreUpdate(shipment.id, normalized);
   } catch (err: any) {
