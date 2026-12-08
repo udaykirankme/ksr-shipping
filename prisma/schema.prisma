@@ -60,9 +60,11 @@ model Shipment {
   
   is_active        Boolean                 @default(true)
   version          Int                     @default(1)
+  customer_id      String?                 @db.Uuid
   
   created_at       DateTime                @default(now()) @db.Timestamp(6)
   updated_at       DateTime                @updatedAt @db.Timestamp(6)
+  customer         Customer?               @relation(fields: [customer_id], references: [id], onDelete: SetNull)
   history          ShipmentStatusHistory[]
 
   @@index([tracking_id])
@@ -71,9 +73,28 @@ model Shipment {
   @@index([current_status])
   @@index([sender_phone])
   @@index([receiver_phone])
+  @@index([customer_id])
   @@index([is_active, booked_date(sort: Desc)])
 
   @@map("shipments")
+}
+
+model Customer {
+  id         String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name       String     @db.VarChar(100)
+  mobile     String     @unique @db.VarChar(20)
+  city       String?    @db.VarChar(100)
+  email      String?    @db.VarChar(150)
+  address    String?    @db.VarChar(255)
+  pincode    String?    @db.VarChar(20)
+  notes      String?    @db.Text
+  created_at DateTime   @default(now()) @db.Timestamp(6)
+  updated_at DateTime   @updatedAt @db.Timestamp(6)
+  shipments  Shipment[]
+
+  @@index([mobile])
+  @@index([name])
+  @@map("customers")
 }
 
 model ShipmentStatusHistory {
@@ -214,6 +235,7 @@ model AdminUser {
   shipment_history ShipmentStatusHistory[]
   quote_history    QuoteStatusHistory[]
   push_subscriptions PushSubscription[]
+  alert_responses  AdminAlertResponse[]
 
   @@map("admin_users")
 }
@@ -277,5 +299,22 @@ model PendingWebhookEvent {
 
   @@index([official_tracking_id])
   @@map("pending_webhook_events")
+}
+
+model AdminAlertResponse {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  alert_key    String   @unique @db.VarChar(255)
+  alert_type   String   @db.VarChar(60)
+  action       String   @default("acknowledged") @db.VarChar(40)
+  note         String?
+  responded_by String?  @db.Uuid
+  responded_at DateTime @default(now()) @db.Timestamp(6)
+  created_at   DateTime @default(now()) @db.Timestamp(6)
+
+  admin_user AdminUser? @relation(fields: [responded_by], references: [id], onDelete: SetNull)
+
+  @@index([alert_type])
+  @@index([responded_at])
+  @@map("admin_alert_responses")
 }
 

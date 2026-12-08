@@ -50,7 +50,7 @@ function normalizePathname(pathname: string): string {
 }
 
 const VALID_ADMIN_DASHBOARD_PATH_RE =
-  /^\/admin\/dashboard(?:\/(?:messages|notifications)(?:\/[^/]+)?|\/(?:quotations|shipments)(?:\/(?:new|[^/]+))?|\/reports|\/settings)?$/;
+  /^\/admin\/dashboard(?:\/(?:alerts|messages|notifications)(?:\/[^/]+)?|\/(?:quotations|shipments)(?:\/(?:new|[^/]+))?|\/reports(?:\/(?:customers(?:\/[^/]+)?|financials(?:\/[^/]+)?|carriers|exports))?|\/settings)?$/;
 
 async function handleAdminSubdomain(request: NextRequest): Promise<NextResponse> {
   const rawPath = request.nextUrl.pathname;

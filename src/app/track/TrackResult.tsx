@@ -802,7 +802,7 @@ export default function TrackResult({
     }
   }, [isDelivered, isAnimationComplete, feedbackDismissed]);
 
-  // Prevent background scrolling and handle Escape dismissal while feedback modal is open
+  // Prevent background scrolling while feedback modal is open
   useEffect(() => {
     if (!showFeedbackModal) return;
 
@@ -815,19 +815,9 @@ export default function TrackResult({
       document.body.style.paddingRight = `${scrollbarWidth}px`;
     }
 
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setShowFeedbackModal(false);
-        setFeedbackDismissed(true);
-      }
-    };
-
-    window.addEventListener("keydown", handleKeyDown);
-
     return () => {
       document.body.style.overflow = originalOverflow;
       document.body.style.paddingRight = originalPaddingRight;
-      window.removeEventListener("keydown", handleKeyDown);
     };
   }, [showFeedbackModal]);
 
@@ -1625,10 +1615,6 @@ export default function TrackResult({
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               transition={{ duration: 0.25 }}
-              onClick={() => {
-                setShowFeedbackModal(false);
-                setFeedbackDismissed(true);
-              }}
               className="fixed inset-0 bg-black/50 backdrop-blur-xs touch-none overscroll-contain"
               aria-hidden="true"
             />
@@ -1655,7 +1641,7 @@ export default function TrackResult({
                   setShowFeedbackModal(false);
                   setFeedbackDismissed(true);
                 }}
-                className="absolute top-4 right-4 p-2 rounded-full text-gray-400 hover:text-gray-600 hover:bg-gray-100 transition-colors cursor-pointer"
+                className="absolute top-4 right-4 z-10 p-2 rounded-full text-gray-400 hover:text-gray-600 hover:bg-gray-100 transition-colors cursor-pointer"
                 aria-label="Close feedback modal"
               >
                 <X className="w-5 h-5" />
@@ -1703,10 +1689,6 @@ export default function TrackResult({
                   href={business.googleReviewUrl || "https://g.page/r/CdBtDQra-a6oEB0/review"}
                   target="_blank"
                   rel="noopener noreferrer"
-                  onClick={() => {
-                    setShowFeedbackModal(false);
-                    setFeedbackDismissed(true);
-                  }}
                   className="w-full inline-flex items-center justify-center gap-2.5 py-3.5 px-6 rounded-xl bg-gradient-to-r from-orange-500 to-orange-600 hover:from-orange-600 hover:to-orange-700 text-white font-bold text-sm sm:text-base shadow-lg shadow-orange-500/25 hover:shadow-orange-500/40 transition-all duration-200 group"
                   id="google-review-modal-btn"
                 >

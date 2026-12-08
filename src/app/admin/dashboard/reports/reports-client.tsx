@@ -7,9 +7,17 @@ import { Button } from "@/components/ui/button";
 import { reportsService, ReportFilters } from "@/lib/reports-service";
 import { DateFilter } from "@/components/dashboard/date-filter";
 import { KpiCards } from "@/components/reports/kpi-cards";
+import {
+  PeriodComparisonCard,
+  QuickAlertsPanel,
+  TopListsAndSplitSection,
+  TwelveMonthTrendSection,
+} from "@/components/reports/OverviewInsights";
+import { ReportsOverviewData } from "@/lib/financial-reports";
 
 export function ReportsClient() {
   const [data, setData] = useState<any>(null);
+  const [overview, setOverview] = useState<ReportsOverviewData | null>(null);
   const [loading, setLoading] = useState(true);
   
   const [dateFilter, setDateFilter] = useState("this-month");
@@ -18,8 +26,30 @@ export function ReportsClient() {
     setLoading(true);
     try {
       const filters: ReportFilters = { dateFilter };
-      const analyticsData = await reportsService.getAnalytics(filters);
-      setData(analyticsData);
+      const [analyticsData, overviewData] = await Promise.all([
+        reportsService.getAnalytics(filters),
+        reportsService.getReportsOverview(dateFilter).catch(() => null),
+      ]);
+
+      if (analyticsData && overviewData) {
+        const merged = {
+          ...analyticsData,
+          shipments: {
+            ...(analyticsData as any).shipments,
+            total: overviewData.periodMetrics.shipments,
+            revenue: overviewData.periodMetrics.revenue,
+            profit: overviewData.periodMetrics.profit,
+            pendingProfitConfirmations: Math.max(
+              (analyticsData as any).shipments?.pendingProfitConfirmations ?? 0,
+              overviewData.periodMetrics.pendingProfitCount
+            ),
+          },
+        };
+        setData(merged);
+      } else {
+        setData(analyticsData);
+      }
+      setOverview(overviewData);
     } catch (err) {
       console.error(err);
     } finally {
@@ -72,6 +102,24 @@ export function ReportsClient() {
           </Link>
         </div>
       )}
+
+      {/* Extended IST Overview Sections */}
+      {loading && !overview ? (
+        <div className="space-y-6 animate-pulse">
+          <div className="bg-white rounded-3xl p-6 border border-gray-100 h-56" />
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="bg-white rounded-3xl p-6 border border-gray-100 h-60" />
+            <div className="bg-white rounded-3xl p-6 border border-gray-100 h-60" />
+          </div>
+        </div>
+      ) : overview ? (
+        <div className="space-y-6">
+          <PeriodComparisonCard comparison={overview.periodComparison} />
+          <TwelveMonthTrendSection trend12Months={overview.trend12Months} />
+          <TopListsAndSplitSection data={overview} />
+          <QuickAlertsPanel alerts={overview.alerts} />
+        </div>
+      ) : null}
     </div>
   );
 }

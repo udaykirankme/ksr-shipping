@@ -5,8 +5,27 @@ import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 import { getDashboardStats } from '@/lib/dashboard-stats';
 import { getShipmentsList } from '@/lib/shipments-query';
-import { parseBusinessDateTime, parseCalendarDate, toBusinessDateInput, toBusinessTimeInput } from '@/lib/datetime';
+import { parseBusinessDateTime, parseCalendarDate, toBusinessDateInput, toBusinessTimeInput, getBusinessMonthRange } from '@/lib/datetime';
 import { stripPhoneSeparators, validateMobileNumber } from '@/lib/phone';
+import {
+  CUSTOMER_TAG_THRESHOLDS,
+  deriveCustomerTag,
+  extractCountryFromReceiverCity,
+  normalizeCustomerMobile,
+} from '@/lib/customer-identity';
+import {
+  buildCarriersAndDestinationsReport,
+  buildDataQualityDiagnostics,
+  buildFinancialMonthDetail,
+  buildFinancialsOverview,
+  buildReportsOverviewDashboard,
+  isValidYearMonth,
+} from '@/lib/financial-reports';
+import {
+  getUnreadAdminAlertsCount,
+  loadAdminAlertsOverview,
+  saveAdminAlertResponse,
+} from '@/lib/admin-alerts-server';
 import { pushService } from '../push-service';
 import { revalidatePath } from 'next/cache';
 import { isDelhiveryService } from '@/lib/courier/aggregation';
@@ -28,11 +47,15 @@ import {
   parseTrackingAlertThresholds,
 } from '@/lib/courier/tracking-alerts';
 
-function safeRevalidateShipments() {
+function safeRevalidateShipments(shipmentId?: string) {
   try {
     revalidatePath('/admin/dashboard/shipments');
     revalidatePath('/admin/dashboard');
+    revalidatePath('/admin/dashboard/reports');
     revalidatePath('/track');
+    if (shipmentId) {
+      revalidatePath(`/admin/dashboard/shipments/${shipmentId}`);
+    }
   } catch {
     // Silently ignore if invoked outside Next.js request context
   }
@@ -165,6 +188,107 @@ function getDateRangeFilter(dateFilter?: string, customStart?: string, customEnd
   return undefined;
 }
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function nonEmptyTrimmed(val: unknown): string | null {
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+async function upsertAndLinkCustomerForShipment(input: {
+  sender_name?: unknown;
+  sender_phone?: unknown;
+  sender_city?: unknown;
+  sender_email?: unknown;
+  sender_address?: unknown;
+  sender_pincode?: unknown;
+}): Promise<string | null> {
+  const mobile = normalizeCustomerMobile(
+    typeof input.sender_phone === 'string' ? input.sender_phone : null
+  );
+  if (!mobile) return null;
+
+  const name = nonEmptyTrimmed(input.sender_name);
+  const city = nonEmptyTrimmed(input.sender_city);
+  const email = nonEmptyTrimmed(input.sender_email);
+  const address = nonEmptyTrimmed(input.sender_address);
+  const pincode = nonEmptyTrimmed(input.sender_pincode);
+
+  const updateFields: Prisma.CustomerUpdateInput = {};
+  if (name) updateFields.name = name.slice(0, 100);
+  if (city) updateFields.city = city.slice(0, 100);
+  if (email) updateFields.email = email.slice(0, 150);
+  if (address) updateFields.address = address.slice(0, 255);
+  if (pincode) updateFields.pincode = pincode.slice(0, 20);
+
+  const existing = await prisma.customer.findUnique({ where: { mobile } });
+  if (existing) {
+    if (Object.keys(updateFields).length > 0) {
+      await prisma.customer.update({
+        where: { id: existing.id },
+        data: updateFields,
+      });
+    }
+    return existing.id;
+  }
+
+  try {
+    const created = await prisma.customer.create({
+      data: {
+        mobile,
+        name: (name || 'Customer').slice(0, 100),
+        city: city ? city.slice(0, 100) : null,
+        email: email ? email.slice(0, 150) : null,
+        address: address ? address.slice(0, 255) : null,
+        pincode: pincode ? pincode.slice(0, 20) : null,
+      },
+    });
+    return created.id;
+  } catch (err: any) {
+    if (err?.code === 'P2002') {
+      const raced = await prisma.customer.findUnique({ where: { mobile } });
+      if (raced) {
+        if (Object.keys(updateFields).length > 0) {
+          await prisma.customer.update({
+            where: { id: raced.id },
+            data: updateFields,
+          });
+        }
+        return raced.id;
+      }
+    }
+    throw err;
+  }
+}
+
+function resolveCustomerDateRangeFilter(params: {
+  month?: string;
+  startDate?: string;
+  endDate?: string;
+  dateFilter?: string;
+  customStart?: string;
+  customEnd?: string;
+}): { gte?: Date; lt?: Date; lte?: Date } | undefined {
+  if (params.month && /^\d{4}-\d{2}$/.test(params.month)) {
+    const [y, m] = params.month.split('-').map(Number);
+    if (y >= 2000 && m >= 1 && m <= 12) {
+      return getBusinessMonthRange(m, y);
+    }
+  }
+  if (params.startDate || params.endDate) {
+    const range: { gte?: Date; lte?: Date } = {};
+    if (params.startDate) {
+      range.gte = parseBusinessDateTime(`${params.startDate}T00:00:00`);
+    }
+    if (params.endDate) {
+      range.lte = parseBusinessDateTime(`${params.endDate}T23:59:59`);
+    }
+    return range;
+  }
+  return getDateRangeFilter(params.dateFilter, params.customStart, params.customEnd);
+}
+
 // --- Centralized Deletion Services ---
 async function deleteShipments(ids: string[]) {
   if (!ids || ids.length === 0) return { count: 0 };
@@ -219,6 +343,7 @@ router.get('/dashboard-stats', async (req, res) => {
     res.status(500).json({ success: false, message: 'Database error'  });
   }
 });
+
 
 router.patch('/shipments/:id/customer-update', async (req, res) => {
   try {
@@ -618,6 +743,7 @@ router.get('/shipments', async (req, res) => {
   }
 });
 
+
 router.get('/shipments/:id', async (req, res) => {
   try {
     const shipment = await prisma.shipment.findUnique({
@@ -650,6 +776,7 @@ router.get('/shipments/:id', async (req, res) => {
     res.status(500).json({ success: false, message: 'Database error'  });
   }
 });
+
 
 
 const generateTrackingId = async () => {
@@ -707,9 +834,25 @@ router.post('/shipments', async (req, res) => {
       }
       delete data.customer_name;
       delete data.contact_number;
+      delete data.customer_id;
+      delete data.customer;
 
       delete data.medium;
       delete data.type;
+
+      if (data.sender_phone) {
+        const linkedCustomerId = await upsertAndLinkCustomerForShipment({
+          sender_name: data.sender_name,
+          sender_phone: data.sender_phone,
+          sender_city: data.sender_city,
+          sender_email: data.sender_email,
+          sender_address: data.sender_address,
+          sender_pincode: data.sender_pincode,
+        });
+        if (linkedCustomerId) {
+          data.customer_id = linkedCustomerId;
+        }
+      }
 
       let shipment;
       let attempts = 0;
@@ -819,6 +962,20 @@ router.post('/shipments', async (req, res) => {
 
     const medium = data.medium;
     delete data.medium;
+    delete data.customer_id;
+    delete data.customer;
+
+    const linkedCustomerId = await upsertAndLinkCustomerForShipment({
+      sender_name: data.sender_name,
+      sender_phone: data.sender_phone,
+      sender_city: data.sender_city,
+      sender_email: data.sender_email,
+      sender_address: data.sender_address,
+      sender_pincode: data.sender_pincode,
+    });
+    if (linkedCustomerId) {
+      data.customer_id = linkedCustomerId;
+    }
 
     let shipment;
     let attempts = 0;
@@ -968,6 +1125,8 @@ router.post('/shipments', async (req, res) => {
       }
     }
 
+    safeRevalidateShipments(shipment?.id);
+
     res.json({
       success: true,
       data: shipment,
@@ -1108,9 +1267,23 @@ router.put('/shipments/:id', async (req, res) => {
     delete updateData.updated_at;
     delete updateData.history;
     delete updateData.user_id;
+    delete updateData.customer_id;
+    delete updateData.customer;
 
     const medium = updateData.medium;
     delete updateData.medium;
+
+    const linkedCustomerId = await upsertAndLinkCustomerForShipment({
+      sender_name: updateData.sender_name,
+      sender_phone: updateData.sender_phone,
+      sender_city: updateData.sender_city,
+      sender_email: updateData.sender_email,
+      sender_address: updateData.sender_address,
+      sender_pincode: updateData.sender_pincode,
+    });
+    if (linkedCustomerId) {
+      updateData.customer_id = linkedCustomerId;
+    }
 
     const shipment = await prisma.shipment.update({
       where: { id: req.params.id, version },
@@ -1160,11 +1333,13 @@ router.put('/shipments/:id', async (req, res) => {
           include: { history: { orderBy: [{ occurred_at: 'desc' }, { created_at: 'desc' }] } },
         });
         if (refreshed) {
+          safeRevalidateShipments(shipment.id);
           return res.json({ success: true, data: refreshed });
         }
       }
     }
 
+    safeRevalidateShipments(shipment.id);
     res.json({ success: true, data: shipment });
   } catch (error: any) {
     if (error instanceof ProfitConfirmationRequiredError) {
@@ -1513,6 +1688,7 @@ router.patch('/shipments/:id/archive', async (req, res) => {
       data: { is_active }
     });
 
+    safeRevalidateShipments(req.params.id);
     res.json({ success: true, data: shipment });
   } catch (error) {
     console.error(error);
@@ -1526,6 +1702,7 @@ router.delete('/shipments/:id', async (req, res) => {
     if (!shipment) return res.status(404).json({ success: false, message: 'Resource not found' });
     
     await deleteShipments([req.params.id]);
+    safeRevalidateShipments(req.params.id);
     res.json({ success: true, data: { success: true } });
   } catch (err) {
     console.error(err);
@@ -1539,6 +1716,7 @@ router.post('/shipments/delete-bulk', async (req, res) => {
     if (!ids || !Array.isArray(ids)) return res.status(400).json({ success: false, message: 'Invalid ids provided' });
 
     await deleteShipments(ids);
+    safeRevalidateShipments();
     res.json({ success: true, data: { success: true } });
   } catch (err) {
     console.error(err);
@@ -1633,6 +1811,7 @@ router.get('/quotations', async (req, res) => {
   }
 });
 
+
 router.get('/quotations/:id', async (req, res) => {
   try {
     let quote = await prisma.quotationRequest.findUnique({
@@ -1660,6 +1839,7 @@ router.get('/quotations/:id', async (req, res) => {
     res.status(500).json({ success: false, message: 'Database error'  });
   }
 });
+
 
 router.post('/quotations', async (req, res) => {
   try {
@@ -1894,6 +2074,7 @@ router.patch('/quotations/:id/star', async (req, res) => {
   }
 });
 
+
 router.post('/quotations/delete-bulk', async (req, res) => {
   try {
     const { ids } = req.body;
@@ -2033,6 +2214,7 @@ router.get('/contact-messages', async (req, res) => {
   }
 });
 
+
 router.get('/contact-messages/:id', async (req, res) => {
   try {
     let item = await prisma.contactSubmission.findUnique({
@@ -2169,6 +2351,7 @@ router.patch('/contact-messages/:id/respond', async (req, res) => {
   }
 });
 
+
 router.post('/contact-messages/:id/activity', async (req, res) => {
   try {
     const { action, note } = req.body;
@@ -2300,15 +2483,106 @@ router.delete('/contact-messages/:id', async (req, res) => {
 
 router.get('/notifications/unread-count', async (_req, res) => {
   try {
-    const [unreadCount, unreadQuotes, unreadContacts] = await Promise.all([
+    const [unreadCount, unreadQuotes, unreadContacts, unreadAlerts] = await Promise.all([
       prisma.notification.count({ where: { read_at: null } }),
       prisma.quotationRequest.count({ where: { opened_at: null } }),
-      prisma.contactSubmission.count({ where: { opened_at: null } })
+      prisma.contactSubmission.count({ where: { opened_at: null } }),
+      getUnreadAdminAlertsCount().catch(() => 0),
     ]);
-    res.json({ success: true, data: { unreadCount, unreadQuotes, unreadContacts } });
+    res.json({ success: true, data: { unreadCount, unreadQuotes, unreadContacts, unreadAlerts } });
   } catch (err) {
     console.error(err);
     res.status(500).json({ success: false, message: 'Database error' });
+  }
+});
+
+router.get('/alerts', async (_req, res) => {
+  try {
+    const data = await loadAdminAlertsOverview();
+    return res.json({ success: true, data });
+  } catch (err: any) {
+    console.error('Admin alerts fetch error:', err);
+    return res.status(500).json({
+      success: false,
+      message: err?.message ? `Failed to load alerts: ${err.message}` : 'Failed to load alerts',
+    });
+  }
+});
+
+router.post('/alerts/:alertKey/respond', async (req, res) => {
+  try {
+    const rawParam = req.params.alertKey || '';
+    let alertKey = rawParam;
+    try {
+      alertKey = decodeURIComponent(rawParam).trim();
+    } catch {
+      alertKey = rawParam.trim();
+    }
+
+    if (!alertKey || alertKey.length > 255) {
+      return res.status(400).json({ success: false, message: 'Invalid alert key' });
+    }
+
+    const alertType =
+      typeof req.body?.alertType === 'string' && req.body.alertType.trim()
+        ? req.body.alertType.trim().slice(0, 60)
+        : 'automation_no_update';
+
+    const action =
+      typeof req.body?.action === 'string' && req.body.action.trim()
+        ? req.body.action.trim().slice(0, 40)
+        : 'acknowledged';
+
+    const note =
+      typeof req.body?.note === 'string' && req.body.note.trim()
+        ? req.body.note.trim()
+        : null;
+
+    const user = (req as any).user;
+    const candidateId =
+      typeof user?.id === 'string'
+        ? user.id
+        : typeof user?.userId === 'string'
+          ? user.userId
+          : null;
+    const uuidRe = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+    const respondedBy = candidateId && uuidRe.test(candidateId) ? candidateId : null;
+
+    const response = await saveAdminAlertResponse({
+      alertKey,
+      alertType,
+      action,
+      note,
+      respondedBy,
+    });
+
+    try {
+      revalidatePath('/admin/dashboard/alerts');
+    } catch {
+      // Ignore outside Next.js request lifecycle
+    }
+
+    const unreadAlerts = await getUnreadAdminAlertsCount().catch(() => 0);
+
+    return res.json({
+      success: true,
+      data: {
+        response: {
+          alert_key: response.alert_key,
+          alert_type: response.alert_type,
+          action: response.action,
+          note: response.note,
+          responded_at: new Date(response.responded_at).toISOString(),
+        },
+        unreadAlerts,
+      },
+    });
+  } catch (err: any) {
+    console.error('Admin alert respond error:', err);
+    return res.status(500).json({
+      success: false,
+      message: err?.message ? `Failed to save alert response: ${err.message}` : 'Failed to save alert response',
+    });
   }
 });
 
@@ -2379,6 +2653,7 @@ router.get('/notifications', async (req, res) => {
   }
 });
 
+
 router.get('/notifications/:id', async (req, res) => {
   try {
     const notification = await prisma.notification.findUnique({
@@ -2394,6 +2669,7 @@ router.get('/notifications/:id', async (req, res) => {
   }
 });
 
+
 router.delete('/notifications/cleanup', async (_req, res) => {
   try {
     const ninetyDaysAgo = new Date();
@@ -2408,6 +2684,7 @@ router.delete('/notifications/cleanup', async (_req, res) => {
     res.status(500).json({ success: false, message: 'Database error'  });
   }
 });
+
 
 router.post('/notifications/delete-bulk', async (req, res) => {
   try {
@@ -2461,6 +2738,7 @@ router.patch('/notifications/read-bulk', async (req, res) => {
   }
 });
 
+
 router.patch('/notifications/read-all', async (_req, res) => {
   try {
     await prisma.notification.updateMany({
@@ -2473,6 +2751,7 @@ router.patch('/notifications/read-all', async (_req, res) => {
     res.status(500).json({ success: false, message: 'Database error'  });
   }
 });
+
 
 router.patch('/notifications/:id/read', async (req, res) => {
   try {
@@ -2487,6 +2766,7 @@ router.patch('/notifications/:id/read', async (req, res) => {
   }
 });
 
+
 router.patch('/notifications/:id/star', async (req, res) => {
   try {
     const { is_starred } = req.body;
@@ -2500,6 +2780,7 @@ router.patch('/notifications/:id/star', async (req, res) => {
     res.status(500).json({ success: false, message: 'Database error'  });
   }
 });
+
 
 
 // --- Reports & Analytics ---
@@ -2621,8 +2902,125 @@ router.get('/reports/analytics', async (req, res) => {
   }
 });
 
+async function fetchActiveFinancialShipments() {
+  return prisma.shipment.findMany({
+    where: { is_active: true },
+    select: {
+      id: true,
+      tracking_id: true,
+      official_tracking_id: true,
+      booked_date: true,
+      created_at: true,
+      shipment_type: true,
+      service: true,
+      sender_name: true,
+      sender_phone: true,
+      sender_city: true,
+      origin: true,
+      customer_id: true,
+      receiver_name: true,
+      receiver_phone: true,
+      receiver_city: true,
+      destination: true,
+      weight: true,
+      received_amount: true,
+      paid_amount: true,
+      miscellaneous_charges: true,
+      profit: true,
+      profit_decision: true,
+      current_status: true,
+    },
+    orderBy: [{ booked_date: 'desc' }, { created_at: 'desc' }],
+  });
+}
 
+router.get('/reports/financials', async (req, res) => {
+  try {
+    const yearParam = typeof req.query.year === 'string' ? req.query.year.trim() : 'all';
+    const rows = await fetchActiveFinancialShipments();
+    const data = buildFinancialsOverview(rows, yearParam);
+    return res.json({ success: true, data });
+  } catch (err) {
+    console.error('Financials list error:', err);
+    return res.status(500).json({ success: false, message: 'Database error' });
+  }
+});
 
+router.get('/reports/financials/:month', async (req, res) => {
+  try {
+    const monthParam = (req.params.month || '').trim();
+    if (!isValidYearMonth(monthParam)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid month parameter. Expected YYYY-MM.',
+      });
+    }
+
+    const rows = await fetchActiveFinancialShipments();
+    const data = buildFinancialMonthDetail(rows, monthParam);
+    return res.json({ success: true, data });
+  } catch (err) {
+    console.error('Financial month detail error:', err);
+    return res.status(500).json({ success: false, message: 'Database error' });
+  }
+});
+
+router.get('/reports/overview', async (req, res) => {
+  try {
+    const dateFilter = typeof req.query.dateFilter === 'string' ? req.query.dateFilter.trim() : 'this-month';
+    const rows = await fetchActiveFinancialShipments();
+    const data = buildReportsOverviewDashboard(rows, dateFilter);
+    return res.json({ success: true, data });
+  } catch (err) {
+    console.error('Reports overview error:', err);
+    return res.status(500).json({ success: false, message: 'Database error' });
+  }
+});
+
+router.get('/reports/carriers', async (req, res) => {
+  try {
+    const dateFilter = typeof req.query.dateFilter === 'string' ? req.query.dateFilter.trim() : 'all-time';
+    const year = typeof req.query.year === 'string' ? req.query.year.trim() : 'all';
+    const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
+    const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
+
+    const rows = await fetchActiveFinancialShipments();
+    const data = buildCarriersAndDestinationsReport(rows, {
+      dateFilter,
+      year,
+      startDate,
+      endDate,
+    });
+    return res.json({ success: true, data });
+  } catch (err) {
+    console.error('Carriers report error:', err);
+    return res.status(500).json({ success: false, message: 'Database error' });
+  }
+});
+
+router.get('/reports/data-quality', async (_req, res) => {
+  try {
+    const [rows, customers] = await Promise.all([
+      fetchActiveFinancialShipments(),
+      prisma.customer.findMany({
+        select: {
+          id: true,
+          name: true,
+          mobile: true,
+          city: true,
+          email: true,
+        },
+        orderBy: [{ name: 'asc' }],
+      }),
+    ]);
+
+    const data = buildDataQualityDiagnostics(rows, customers);
+    return res.json({ success: true, data });
+  } catch (err) {
+    console.error('Data quality diagnostics error:', err);
+    return res.status(500).json({ success: false, message: 'Database error' });
+  }
+});
 
 // --- Settings Endpoints ---
 
@@ -3169,6 +3567,1062 @@ router.post('/push/unsubscribe', async (req, res) => {
   } catch (error) {
     console.error('Push unsubscribe error:', error);
     res.status(500).json({ success: false, message: 'Failed to unsubscribe' });
+  }
+});
+
+// --- Customer CRUD & Analytics Routes ---
+
+router.get('/customers', async (req, res) => {
+  try {
+    const searchRaw = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const mobileParam = typeof req.query.mobile === 'string' ? req.query.mobile.trim() : '';
+    const isSuggestions = req.query.suggestions === 'true';
+    const includeRecipients = req.query.includeRecipients === 'true' || isSuggestions;
+    const includePastReceivers =
+      isSuggestions && req.query.includeReceivers !== 'false' && Boolean(searchRaw) && !mobileParam;
+    const exactNormalizedMobile = mobileParam ? normalizeCustomerMobile(mobileParam) : '';
+
+    if (isSuggestions && !searchRaw && !mobileParam) {
+      return res.json({
+        success: true,
+        data: [],
+        total: 0,
+      });
+    }
+    const tagParam = typeof req.query.tag === 'string' ? req.query.tag.trim() : '';
+    const countryParam = typeof req.query.country === 'string' ? req.query.country.trim() : '';
+    const carrierParam =
+      typeof req.query.carrier === 'string'
+        ? req.query.carrier.trim()
+        : typeof req.query.service === 'string'
+          ? req.query.service.trim()
+          : '';
+    const sortBy = typeof req.query.sortBy === 'string' ? req.query.sortBy.trim() : 'last_shipment_date';
+    const sortOrder = typeof req.query.sortOrder === 'string' && req.query.sortOrder.toLowerCase() === 'asc' ? 'asc' : 'desc';
+
+    const dateRange = resolveCustomerDateRangeFilter({
+      month: typeof req.query.month === 'string' ? req.query.month : undefined,
+      startDate: typeof req.query.startDate === 'string' ? req.query.startDate : undefined,
+      endDate: typeof req.query.endDate === 'string' ? req.query.endDate : undefined,
+      dateFilter: typeof req.query.dateFilter === 'string' ? req.query.dateFilter : undefined,
+      customStart: typeof req.query.customStart === 'string' ? req.query.customStart : undefined,
+      customEnd: typeof req.query.customEnd === 'string' ? req.query.customEnd : undefined,
+    });
+
+    const normalizeCountryFilter =
+      countryParam && countryParam.toLowerCase() !== 'all' ? countryParam.toLowerCase() : '';
+    const normalizeCarrierFilter =
+      carrierParam && carrierParam.toLowerCase() !== 'all' ? carrierParam.toLowerCase() : '';
+    const normalizeTagFilter =
+      tagParam && tagParam.toLowerCase() !== 'all' ? tagParam.toLowerCase() : '';
+
+    const hasShipmentFilter = Boolean(dateRange || normalizeCountryFilter || normalizeCarrierFilter);
+
+    const [customers, activeShipments] = await Promise.all([
+      prisma.customer.findMany({
+        orderBy: [{ updated_at: 'desc' }, { created_at: 'desc' }],
+      }),
+      prisma.shipment.findMany({
+        where: {
+          is_active: true,
+          ...(!includePastReceivers ? { customer_id: { not: null } } : {}),
+        },
+        select: {
+          id: true,
+          customer_id: true,
+          booked_date: true,
+          created_at: true,
+          weight: true,
+          received_amount: true,
+          profit: true,
+          service: true,
+          shipment_type: true,
+          receiver_city: true,
+          destination: true,
+          ...(includeRecipients || includePastReceivers
+            ? {
+                receiver_name: true,
+                receiver_phone: true,
+                receiver_email: true,
+                receiver_address: true,
+                receiver_pincode: true,
+              }
+            : {}),
+        },
+        orderBy: [{ booked_date: 'desc' }, { created_at: 'desc' }],
+      }),
+    ]);
+
+    const shipmentsByCustomer = new Map<string, typeof activeShipments>();
+    const availableCountriesSet = new Set<string>();
+    const availableCarriersSet = new Set<string>();
+
+    for (const s of activeShipments) {
+      if (!s.customer_id) continue;
+      const country = extractCountryFromReceiverCity(s.receiver_city, s.shipment_type, s.destination);
+      if (country) availableCountriesSet.add(country);
+      if (s.service) availableCarriersSet.add(s.service);
+
+      const list = shipmentsByCustomer.get(s.customer_id);
+      if (list) {
+        list.push(s);
+      } else {
+        shipmentsByCustomer.set(s.customer_id, [s]);
+      }
+    }
+
+    const searchLower = searchRaw.toLowerCase();
+    const searchMobile = searchRaw ? normalizeCustomerMobile(searchRaw) : '';
+    const now = new Date();
+
+    const tagCounts = {
+      New: 0,
+      Repeat: 0,
+      Loyal: 0,
+      Inactive: 0,
+    };
+
+    const enriched = [];
+
+    for (const customer of customers) {
+      const lifetimeShipments = shipmentsByCustomer.get(customer.id) || [];
+      const lifetimeLastDate = lifetimeShipments[0]?.booked_date ?? null;
+      const tag = deriveCustomerTag(lifetimeShipments.length, lifetimeLastDate, now);
+
+      const filteredShipments = hasShipmentFilter
+        ? lifetimeShipments.filter((s) => {
+            if (dateRange) {
+              const bd = s.booked_date;
+              if (dateRange.gte && bd < dateRange.gte) return false;
+              if (dateRange.lt && bd >= dateRange.lt) return false;
+              if (dateRange.lte && bd > dateRange.lte) return false;
+            }
+            if (normalizeCountryFilter) {
+              const country = extractCountryFromReceiverCity(
+                s.receiver_city,
+                s.shipment_type,
+                s.destination
+              ).toLowerCase();
+              if (country !== normalizeCountryFilter) return false;
+            }
+            if (normalizeCarrierFilter) {
+              const svc = (s.service || '').toLowerCase();
+              if (svc !== normalizeCarrierFilter && !svc.includes(normalizeCarrierFilter)) {
+                return false;
+              }
+            }
+            return true;
+          })
+        : lifetimeShipments;
+
+      if (hasShipmentFilter && filteredShipments.length === 0) {
+        continue;
+      }
+
+      if (mobileParam) {
+        if (!exactNormalizedMobile || customer.mobile !== exactNormalizedMobile) {
+          continue;
+        }
+      }
+
+      if (searchRaw) {
+        const matchesText =
+          customer.name.toLowerCase().includes(searchLower) ||
+          customer.mobile.toLowerCase().includes(searchLower) ||
+          (customer.city && customer.city.toLowerCase().includes(searchLower)) ||
+          (customer.email && customer.email.toLowerCase().includes(searchLower));
+        const matchesMobile = Boolean(searchMobile && customer.mobile.includes(searchMobile));
+        if (!matchesText && !matchesMobile) {
+          continue;
+        }
+      }
+
+      tagCounts[tag]++;
+
+      if (normalizeTagFilter && tag.toLowerCase() !== normalizeTagFilter) {
+        continue;
+      }
+
+      let totalKgs = 0;
+      let totalRevenue = 0;
+      let totalProfit = 0;
+      const countryCounts = new Map<string, number>();
+      const carrierCounts = new Map<string, number>();
+
+      for (const s of filteredShipments) {
+        totalKgs += Number(s.weight) || 0;
+        totalRevenue += Number(s.received_amount) || 0;
+        totalProfit += Number(s.profit) || 0;
+
+        const c = extractCountryFromReceiverCity(s.receiver_city, s.shipment_type, s.destination);
+        countryCounts.set(c, (countryCounts.get(c) || 0) + 1);
+        if (s.service) {
+          carrierCounts.set(s.service, (carrierCounts.get(s.service) || 0) + 1);
+        }
+      }
+
+      const lastShipmentDate = filteredShipments[0]?.booked_date ?? null;
+      const firstShipmentDate =
+        filteredShipments.length > 0
+          ? filteredShipments[filteredShipments.length - 1].booked_date
+          : null;
+
+      const countries = Array.from(countryCounts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .map(([country, count]) => ({ country, count }));
+
+      const carriers = Array.from(carrierCounts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .map(([carrier, count]) => ({ carrier, count }));
+
+      let recipients: Array<{
+        receiver_name: string;
+        receiver_phone: string;
+        receiver_email: string;
+        receiver_address: string;
+        receiver_city: string;
+        receiver_pincode: string;
+        country: string;
+        shipment_count: number;
+        last_shipment_date: Date;
+      }> | undefined;
+
+      if (includeRecipients) {
+        const recMap = new Map<
+          string,
+          {
+            receiver_name: string;
+            receiver_phone: string;
+            receiver_email: string;
+            receiver_address: string;
+            receiver_city: string;
+            receiver_pincode: string;
+            country: string;
+            shipment_count: number;
+            last_shipment_date: Date;
+          }
+        >();
+
+        for (const s of lifetimeShipments) {
+          const recName = ((s as any).receiver_name || '').trim();
+          const recPhone = ((s as any).receiver_phone || '').trim();
+          const recCity = (s.receiver_city || '').trim();
+          if (!recName && !recPhone && !recCity) continue;
+
+          const normRecPhone = normalizeCustomerMobile(recPhone) || recPhone;
+          const recKey = `${recName.toLowerCase()}|${normRecPhone}`;
+          const country = extractCountryFromReceiverCity(s.receiver_city, s.shipment_type, s.destination);
+          const recEmail = ((s as any).receiver_email || '').trim();
+          const recAddress = ((s as any).receiver_address || '').trim();
+          const recPincode = ((s as any).receiver_pincode || '').trim();
+
+          const existingRec = recMap.get(recKey);
+          if (existingRec) {
+            existingRec.shipment_count++;
+            if (!existingRec.receiver_email && recEmail) existingRec.receiver_email = recEmail;
+            if (!existingRec.receiver_address && recAddress) existingRec.receiver_address = recAddress;
+            if (!existingRec.receiver_pincode && recPincode) existingRec.receiver_pincode = recPincode;
+            if (!existingRec.receiver_city && recCity) existingRec.receiver_city = recCity;
+            if (s.booked_date > existingRec.last_shipment_date) {
+              existingRec.last_shipment_date = s.booked_date;
+            }
+          } else {
+            recMap.set(recKey, {
+              receiver_name: recName,
+              receiver_phone: recPhone,
+              receiver_email: recEmail,
+              receiver_address: recAddress,
+              receiver_city: recCity,
+              receiver_pincode: recPincode,
+              country,
+              shipment_count: 1,
+              last_shipment_date: s.booked_date,
+            });
+          }
+        }
+
+        recipients = Array.from(recMap.values()).sort(
+          (a, b) =>
+            b.shipment_count - a.shipment_count ||
+            new Date(b.last_shipment_date).getTime() - new Date(a.last_shipment_date).getTime()
+        );
+      }
+
+      enriched.push({
+        id: customer.id,
+        name: customer.name,
+        mobile: customer.mobile,
+        city: customer.city,
+        email: customer.email,
+        address: customer.address,
+        pincode: customer.pincode,
+        notes: customer.notes,
+        created_at: customer.created_at,
+        updated_at: customer.updated_at,
+        tag,
+        shipment_count: filteredShipments.length,
+        lifetime_shipment_count: lifetimeShipments.length,
+        total_kgs: Math.round(totalKgs * 100) / 100,
+        total_revenue: Math.round(totalRevenue * 100) / 100,
+        total_profit: Math.round(totalProfit * 100) / 100,
+        first_shipment_date: firstShipmentDate,
+        last_shipment_date: lastShipmentDate,
+        countries,
+        carriers,
+        ...(includeRecipients ? { recipients } : {}),
+      });
+    }
+
+    if (includePastReceivers && !normalizeTagFilter && !hasShipmentFilter) {
+      const existingCustomerKeys = new Set<string>();
+      for (const c of customers) {
+        const normCustPhone = normalizeCustomerMobile(c.mobile) || c.mobile;
+        existingCustomerKeys.add(`${c.name.trim().toLowerCase()}|${normCustPhone}`);
+      }
+
+      const pastRecMap = new Map<
+        string,
+        {
+          recKey: string;
+          receiver_name: string;
+          receiver_phone: string;
+          receiver_email: string;
+          receiver_address: string;
+          receiver_city: string;
+          receiver_pincode: string;
+          country: string;
+          shipment_count: number;
+          last_shipment_date: Date;
+        }
+      >();
+
+      for (const s of activeShipments) {
+        if (s.shipment_type === 'Packing') continue;
+        const recName = ((s as any).receiver_name || '').trim();
+        const recPhone = ((s as any).receiver_phone || '').trim();
+        const recCity = (s.receiver_city || '').trim();
+        const recEmail = ((s as any).receiver_email || '').trim();
+        const recAddress = ((s as any).receiver_address || '').trim();
+        const recPincode = ((s as any).receiver_pincode || '').trim();
+        if (!recName && !recPhone) continue;
+
+        const normRecPhone = normalizeCustomerMobile(recPhone) || recPhone;
+        const recKey = `${recName.toLowerCase()}|${normRecPhone}`;
+        if (existingCustomerKeys.has(recKey)) continue;
+
+        const country = extractCountryFromReceiverCity(s.receiver_city, s.shipment_type, s.destination);
+        const existingRec = pastRecMap.get(recKey);
+        if (existingRec) {
+          existingRec.shipment_count += 1;
+          if (!existingRec.receiver_email && recEmail) existingRec.receiver_email = recEmail;
+          if (!existingRec.receiver_address && recAddress) existingRec.receiver_address = recAddress;
+          if (!existingRec.receiver_pincode && recPincode) existingRec.receiver_pincode = recPincode;
+          if (!existingRec.receiver_city && recCity) existingRec.receiver_city = recCity;
+          if (s.booked_date > existingRec.last_shipment_date) {
+            existingRec.last_shipment_date = s.booked_date;
+          }
+        } else {
+          pastRecMap.set(recKey, {
+            recKey,
+            receiver_name: recName,
+            receiver_phone: recPhone,
+            receiver_email: recEmail,
+            receiver_address: recAddress,
+            receiver_city: recCity,
+            receiver_pincode: recPincode,
+            country,
+            shipment_count: 1,
+            last_shipment_date: s.booked_date,
+          });
+        }
+      }
+
+      for (const rec of pastRecMap.values()) {
+        const normRecPhone = normalizeCustomerMobile(rec.receiver_phone) || rec.receiver_phone;
+        const matchesText =
+          rec.receiver_name.toLowerCase().includes(searchLower) ||
+          rec.receiver_phone.toLowerCase().includes(searchLower) ||
+          (rec.receiver_city && rec.receiver_city.toLowerCase().includes(searchLower)) ||
+          (rec.receiver_email && rec.receiver_email.toLowerCase().includes(searchLower));
+        const matchesMobile = Boolean(searchMobile && normRecPhone.includes(searchMobile));
+        if (!matchesText && !matchesMobile) continue;
+
+        enriched.push({
+          id: `rec:${rec.recKey}`,
+          name: rec.receiver_name || rec.receiver_phone,
+          mobile: rec.receiver_phone,
+          city: rec.receiver_city || null,
+          email: rec.receiver_email || null,
+          address: rec.receiver_address || null,
+          pincode: rec.receiver_pincode || null,
+          notes: null,
+          created_at: rec.last_shipment_date,
+          updated_at: rec.last_shipment_date,
+          tag: 'Receiver' as const,
+          shipment_count: rec.shipment_count,
+          lifetime_shipment_count: rec.shipment_count,
+          total_kgs: 0,
+          total_revenue: 0,
+          total_profit: 0,
+          first_shipment_date: rec.last_shipment_date,
+          last_shipment_date: rec.last_shipment_date,
+          countries: rec.country ? [{ country: rec.country, count: rec.shipment_count }] : [],
+          carriers: [],
+          ...(includeRecipients ? { recipients: [] } : {}),
+        });
+      }
+    }
+
+    const dir = sortOrder === 'asc' ? 1 : -1;
+    enriched.sort((a, b) => {
+      if (isSuggestions && searchRaw) {
+        const aNamePrefix = a.name.toLowerCase().startsWith(searchLower);
+        const bNamePrefix = b.name.toLowerCase().startsWith(searchLower);
+        if (aNamePrefix !== bNamePrefix) return aNamePrefix ? -1 : 1;
+
+        const aPhone = normalizeCustomerMobile(a.mobile) || a.mobile;
+        const bPhone = normalizeCustomerMobile(b.mobile) || b.mobile;
+        const phonePrefixNeedle = searchMobile || searchLower;
+        const aPhonePrefix = Boolean(phonePrefixNeedle && aPhone.startsWith(phonePrefixNeedle));
+        const bPhonePrefix = Boolean(phonePrefixNeedle && bPhone.startsWith(phonePrefixNeedle));
+        if (aPhonePrefix !== bPhonePrefix) return aPhonePrefix ? -1 : 1;
+
+        const aIsSaved = !String(a.id).startsWith('rec:');
+        const bIsSaved = !String(b.id).startsWith('rec:');
+        if (aIsSaved !== bIsSaved) return aIsSaved ? -1 : 1;
+      }
+
+      switch (sortBy) {
+        case 'name':
+          return a.name.localeCompare(b.name) * dir;
+        case 'shipment_count':
+          return (a.shipment_count - b.shipment_count) * dir;
+        case 'total_kgs':
+        case 'weight':
+          return (a.total_kgs - b.total_kgs) * dir;
+        case 'total_revenue':
+        case 'revenue':
+          return (a.total_revenue - b.total_revenue) * dir;
+        case 'total_profit':
+        case 'profit':
+          return (a.total_profit - b.total_profit) * dir;
+        case 'created_at':
+          return (new Date(a.created_at).getTime() - new Date(b.created_at).getTime()) * dir;
+        case 'last_shipment_date':
+        default: {
+          const aTime = a.last_shipment_date ? new Date(a.last_shipment_date).getTime() : null;
+          const bTime = b.last_shipment_date ? new Date(b.last_shipment_date).getTime() : null;
+          if (aTime === null && bTime === null) return a.name.localeCompare(b.name);
+          if (aTime === null) return 1;
+          if (bTime === null) return -1;
+          return (aTime - bTime) * dir;
+        }
+      }
+    });
+
+    const total = enriched.length;
+    const summaryTotals = enriched.reduce(
+      (acc, c) => {
+        acc.totalShipments += c.shipment_count;
+        acc.totalKgs += c.total_kgs;
+        acc.totalRevenue += c.total_revenue;
+        acc.totalProfit += c.total_profit;
+        return acc;
+      },
+      { totalShipments: 0, totalKgs: 0, totalRevenue: 0, totalProfit: 0 }
+    );
+
+    const pageParam = req.query.page !== undefined ? Math.max(1, Number(req.query.page) || 1) : null;
+    const limitParam = req.query.limit !== undefined ? Math.max(1, Math.min(200, Number(req.query.limit) || 50)) : null;
+
+    const effectivePage = pageParam ?? 1;
+    const data = limitParam
+      ? enriched.slice((effectivePage - 1) * limitParam, effectivePage * limitParam)
+      : enriched;
+
+    return res.json({
+      success: true,
+      data,
+      total,
+      ...(limitParam ? { page: effectivePage, limit: limitParam } : {}),
+      summary: {
+        totalCustomers: total,
+        tagCounts,
+        totalShipments: summaryTotals.totalShipments,
+        totalKgs: Math.round(summaryTotals.totalKgs * 100) / 100,
+        totalRevenue: Math.round(summaryTotals.totalRevenue * 100) / 100,
+        totalProfit: Math.round(summaryTotals.totalProfit * 100) / 100,
+      },
+      filterOptions: {
+        countries: Array.from(availableCountriesSet).sort(),
+        carriers: Array.from(availableCarriersSet).sort(),
+      },
+      thresholds: CUSTOMER_TAG_THRESHOLDS,
+    });
+  } catch (error: any) {
+    console.error('List customers error:', error);
+    return res.status(500).json({ success: false, message: error.message || 'Database error' });
+  }
+});
+
+router.get('/recipients/suggestions', async (req, res) => {
+  try {
+    const searchRaw = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const limitParam = Math.max(1, Math.min(25, Number(req.query.limit) || 8));
+
+    if (!searchRaw) {
+      return res.json({ success: true, data: [] });
+    }
+
+    const [shipments, customers] = await Promise.all([
+      prisma.shipment.findMany({
+        where: {
+          is_active: true,
+          shipment_type: { not: 'Packing' },
+        },
+        select: {
+          customer_id: true,
+          receiver_name: true,
+          receiver_phone: true,
+          receiver_email: true,
+          receiver_address: true,
+          receiver_city: true,
+          receiver_pincode: true,
+          shipment_type: true,
+          destination: true,
+          booked_date: true,
+        },
+        orderBy: [{ booked_date: 'desc' }, { created_at: 'desc' }],
+      }),
+      prisma.customer.findMany({
+        orderBy: [{ updated_at: 'desc' }, { created_at: 'desc' }],
+      }),
+    ]);
+
+    const customerShipmentCount = new Map<string, number>();
+    const customerLastDate = new Map<string, Date>();
+    for (const s of shipments) {
+      if (!s.customer_id) continue;
+      customerShipmentCount.set(s.customer_id, (customerShipmentCount.get(s.customer_id) || 0) + 1);
+      const prevDate = customerLastDate.get(s.customer_id);
+      if (!prevDate || s.booked_date > prevDate) {
+        customerLastDate.set(s.customer_id, s.booked_date);
+      }
+    }
+
+    const recMap = new Map<
+      string,
+      {
+        receiver_name: string;
+        receiver_phone: string;
+        receiver_email: string;
+        receiver_address: string;
+        receiver_city: string;
+        receiver_pincode: string;
+        country: string;
+        shipment_count: number;
+        last_shipment_date: Date;
+      }
+    >();
+
+    for (const s of shipments) {
+      const recName = (s.receiver_name || '').trim();
+      const recPhone = (s.receiver_phone || '').trim();
+      const recCity = (s.receiver_city || '').trim();
+      if (!recName && !recPhone) continue;
+
+      const normRecPhone = normalizeCustomerMobile(recPhone) || recPhone;
+      const recKey = `${recName.toLowerCase()}|${normRecPhone}`;
+      const country = extractCountryFromReceiverCity(s.receiver_city, s.shipment_type, s.destination);
+      const recEmail = (s.receiver_email || '').trim();
+      const recAddress = (s.receiver_address || '').trim();
+      const recPincode = (s.receiver_pincode || '').trim();
+
+      const existing = recMap.get(recKey);
+      if (existing) {
+        existing.shipment_count += 1;
+        if (!existing.receiver_email && recEmail) existing.receiver_email = recEmail;
+        if (!existing.receiver_address && recAddress) existing.receiver_address = recAddress;
+        if (!existing.receiver_pincode && recPincode) existing.receiver_pincode = recPincode;
+        if (!existing.receiver_city && recCity) existing.receiver_city = recCity;
+        if (s.booked_date > existing.last_shipment_date) {
+          existing.last_shipment_date = s.booked_date;
+        }
+      } else {
+        recMap.set(recKey, {
+          receiver_name: recName,
+          receiver_phone: recPhone,
+          receiver_email: recEmail,
+          receiver_address: recAddress,
+          receiver_city: recCity,
+          receiver_pincode: recPincode,
+          country,
+          shipment_count: 1,
+          last_shipment_date: s.booked_date,
+        });
+      }
+    }
+
+    for (const c of customers) {
+      const custName = c.name.trim();
+      const custPhone = c.mobile.trim();
+      if (!custName && !custPhone) continue;
+
+      const normCustPhone = normalizeCustomerMobile(custPhone) || custPhone;
+      const custKey = `${custName.toLowerCase()}|${normCustPhone}`;
+      const existing = recMap.get(custKey);
+      const count = customerShipmentCount.get(c.id) || 0;
+      const lastDate = customerLastDate.get(c.id) || c.updated_at || c.created_at;
+
+      if (existing) {
+        if (!existing.receiver_email && c.email) existing.receiver_email = c.email.trim();
+        if (!existing.receiver_address && c.address) existing.receiver_address = c.address.trim();
+        if (!existing.receiver_pincode && c.pincode) existing.receiver_pincode = c.pincode.trim();
+        if (!existing.receiver_city && c.city) existing.receiver_city = c.city.trim();
+      } else {
+        recMap.set(custKey, {
+          receiver_name: custName,
+          receiver_phone: custPhone,
+          receiver_email: (c.email || '').trim(),
+          receiver_address: (c.address || '').trim(),
+          receiver_city: (c.city || '').trim(),
+          receiver_pincode: (c.pincode || '').trim(),
+          country: '',
+          shipment_count: count,
+          last_shipment_date: lastDate,
+        });
+      }
+    }
+
+    const searchLower = searchRaw.toLowerCase();
+    const searchMobile = searchRaw ? normalizeCustomerMobile(searchRaw) : '';
+
+    const matched = Array.from(recMap.values())
+      .filter((r) => {
+        const textMatch =
+          r.receiver_name.toLowerCase().includes(searchLower) ||
+          r.receiver_phone.toLowerCase().includes(searchLower) ||
+          r.receiver_city.toLowerCase().includes(searchLower) ||
+          r.receiver_email.toLowerCase().includes(searchLower);
+        const normPhone = normalizeCustomerMobile(r.receiver_phone) || r.receiver_phone;
+        const phoneMatch = Boolean(searchMobile && normPhone.includes(searchMobile));
+        return textMatch || phoneMatch;
+      })
+      .sort((a, b) => {
+        const aNamePrefix = a.receiver_name.toLowerCase().startsWith(searchLower);
+        const bNamePrefix = b.receiver_name.toLowerCase().startsWith(searchLower);
+        if (aNamePrefix !== bNamePrefix) return aNamePrefix ? -1 : 1;
+
+        const aPhone = normalizeCustomerMobile(a.receiver_phone) || a.receiver_phone;
+        const bPhone = normalizeCustomerMobile(b.receiver_phone) || b.receiver_phone;
+        const phonePrefixNeedle = searchMobile || searchLower;
+        const aPhonePrefix = Boolean(phonePrefixNeedle && aPhone.startsWith(phonePrefixNeedle));
+        const bPhonePrefix = Boolean(phonePrefixNeedle && bPhone.startsWith(phonePrefixNeedle));
+        if (aPhonePrefix !== bPhonePrefix) return aPhonePrefix ? -1 : 1;
+
+        return (
+          b.shipment_count - a.shipment_count ||
+          b.last_shipment_date.getTime() - a.last_shipment_date.getTime()
+        );
+      })
+      .slice(0, limitParam);
+
+    return res.json({ success: true, data: matched });
+  } catch (error: any) {
+    console.error('Recipient suggestions error:', error);
+    return res.status(500).json({ success: false, message: error.message || 'Database error' });
+  }
+});
+
+router.get('/customers/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!UUID_REGEX.test(id)) {
+      return res.status(400).json({ success: false, message: 'Invalid customer ID' });
+    }
+
+    const customer = await prisma.customer.findUnique({ where: { id } });
+    if (!customer) {
+      return res.status(404).json({ success: false, message: 'Customer not found' });
+    }
+
+    const shipments = await prisma.shipment.findMany({
+      where: {
+        customer_id: id,
+        is_active: true,
+      },
+      orderBy: [{ booked_date: 'desc' }, { created_at: 'desc' }],
+    });
+
+    let totalKgs = 0;
+    let totalRevenue = 0;
+    let totalPaid = 0;
+    let totalMisc = 0;
+    let totalProfit = 0;
+
+    const destinationMap = new Map<
+      string,
+      {
+        country: string;
+        shipment_count: number;
+        total_kgs: number;
+        total_revenue: number;
+        total_profit: number;
+        last_shipment_date: Date;
+      }
+    >();
+
+    const recipientMap = new Map<
+      string,
+      {
+        receiver_name: string;
+        receiver_phone: string;
+        receiver_email: string;
+        receiver_address: string;
+        receiver_city: string;
+        receiver_pincode: string;
+        country: string;
+        shipment_count: number;
+        total_kgs: number;
+        total_revenue: number;
+        last_shipment_date: Date;
+      }
+    >();
+
+    const carrierMap = new Map<
+      string,
+      {
+        service: string;
+        shipment_count: number;
+        total_kgs: number;
+        total_revenue: number;
+        total_profit: number;
+      }
+    >();
+
+    const enrichedShipments = shipments.map((s) => {
+      const weight = Number(s.weight) || 0;
+      const revenue = Number(s.received_amount) || 0;
+      const paid = Number(s.paid_amount) || 0;
+      const misc = Number((s as any).miscellaneous_charges) || 0;
+      const profit = Number(s.profit) || 0;
+      const country = extractCountryFromReceiverCity(s.receiver_city, s.shipment_type, s.destination);
+
+      totalKgs += weight;
+      totalRevenue += revenue;
+      totalPaid += paid;
+      totalMisc += misc;
+      totalProfit += profit;
+
+      const destEntry = destinationMap.get(country);
+      if (destEntry) {
+        destEntry.shipment_count++;
+        destEntry.total_kgs += weight;
+        destEntry.total_revenue += revenue;
+        destEntry.total_profit += profit;
+        if (s.booked_date > destEntry.last_shipment_date) {
+          destEntry.last_shipment_date = s.booked_date;
+        }
+      } else {
+        destinationMap.set(country, {
+          country,
+          shipment_count: 1,
+          total_kgs: weight,
+          total_revenue: revenue,
+          total_profit: profit,
+          last_shipment_date: s.booked_date,
+        });
+      }
+
+      const normRecPhone = normalizeCustomerMobile(s.receiver_phone) || (s.receiver_phone || '').trim();
+      const recKey = `${(s.receiver_name || '').trim().toLowerCase()}|${normRecPhone}`;
+      const recEntry = recipientMap.get(recKey);
+      if (recEntry) {
+        recEntry.shipment_count++;
+        recEntry.total_kgs += weight;
+        recEntry.total_revenue += revenue;
+        if (!recEntry.receiver_email && s.receiver_email) recEntry.receiver_email = s.receiver_email;
+        if (!recEntry.receiver_address && s.receiver_address) recEntry.receiver_address = s.receiver_address;
+        if (!recEntry.receiver_pincode && s.receiver_pincode) recEntry.receiver_pincode = s.receiver_pincode;
+        if (!recEntry.receiver_city && s.receiver_city) recEntry.receiver_city = s.receiver_city;
+        if (s.booked_date > recEntry.last_shipment_date) {
+          recEntry.last_shipment_date = s.booked_date;
+        }
+      } else {
+        recipientMap.set(recKey, {
+          receiver_name: s.receiver_name || '',
+          receiver_phone: s.receiver_phone || '',
+          receiver_email: s.receiver_email || '',
+          receiver_address: s.receiver_address || '',
+          receiver_city: s.receiver_city || '',
+          receiver_pincode: s.receiver_pincode || '',
+          country,
+          shipment_count: 1,
+          total_kgs: weight,
+          total_revenue: revenue,
+          last_shipment_date: s.booked_date,
+        });
+      }
+
+      const serviceKey = s.service || 'Unknown';
+      const carrierEntry = carrierMap.get(serviceKey);
+      if (carrierEntry) {
+        carrierEntry.shipment_count++;
+        carrierEntry.total_kgs += weight;
+        carrierEntry.total_revenue += revenue;
+        carrierEntry.total_profit += profit;
+      } else {
+        carrierMap.set(serviceKey, {
+          service: serviceKey,
+          shipment_count: 1,
+          total_kgs: weight,
+          total_revenue: revenue,
+          total_profit: profit,
+        });
+      }
+
+      return {
+        ...s,
+        country,
+      };
+    });
+
+    const lastShipmentDate = shipments[0]?.booked_date ?? null;
+    const firstShipmentDate = shipments.length > 0 ? shipments[shipments.length - 1].booked_date : null;
+    const tag = deriveCustomerTag(shipments.length, lastShipmentDate);
+
+    const round2 = (n: number) => Math.round(n * 100) / 100;
+
+    return res.json({
+      success: true,
+      data: {
+        customer,
+        tag,
+        stats: {
+          shipment_count: shipments.length,
+          total_kgs: round2(totalKgs),
+          total_revenue: round2(totalRevenue),
+          total_paid: round2(totalPaid),
+          total_misc: round2(totalMisc),
+          total_profit: round2(totalProfit),
+          avg_order_value: shipments.length > 0 ? round2(totalRevenue / shipments.length) : 0,
+          first_shipment_date: firstShipmentDate,
+          last_shipment_date: lastShipmentDate,
+        },
+        destinations: Array.from(destinationMap.values())
+          .map((d) => ({
+            ...d,
+            total_kgs: round2(d.total_kgs),
+            total_revenue: round2(d.total_revenue),
+            total_profit: round2(d.total_profit),
+          }))
+          .sort((a, b) => b.shipment_count - a.shipment_count),
+        recipients: Array.from(recipientMap.values())
+          .map((r) => ({
+            ...r,
+            total_kgs: round2(r.total_kgs),
+            total_revenue: round2(r.total_revenue),
+          }))
+          .sort((a, b) => b.shipment_count - a.shipment_count),
+        carriers: Array.from(carrierMap.values())
+          .map((c) => ({
+            ...c,
+            total_kgs: round2(c.total_kgs),
+            total_revenue: round2(c.total_revenue),
+            total_profit: round2(c.total_profit),
+          }))
+          .sort((a, b) => b.shipment_count - a.shipment_count),
+        shipments: enrichedShipments,
+      },
+    });
+  } catch (error: any) {
+    console.error('Get customer profile error:', error);
+    return res.status(500).json({ success: false, message: error.message || 'Database error' });
+  }
+});
+
+router.patch('/customers/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!UUID_REGEX.test(id)) {
+      return res.status(400).json({ success: false, message: 'Invalid customer ID' });
+    }
+
+    const existing = await prisma.customer.findUnique({ where: { id } });
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Customer not found' });
+    }
+
+    const { name, mobile, city, email, address, pincode, notes } = req.body || {};
+    const updateData: Prisma.CustomerUpdateInput = {};
+
+    if (name !== undefined) {
+      const cleanedName = nonEmptyTrimmed(name);
+      if (!cleanedName) {
+        return res.status(400).json({ success: false, message: 'Customer name cannot be empty' });
+      }
+      updateData.name = cleanedName.slice(0, 100);
+    }
+
+    if (mobile !== undefined) {
+      const normalized = normalizeCustomerMobile(typeof mobile === 'string' ? mobile : String(mobile ?? ''));
+      if (!normalized) {
+        return res.status(400).json({ success: false, message: 'Valid mobile number is required' });
+      }
+      if (normalized !== existing.mobile) {
+        const conflict = await prisma.customer.findUnique({ where: { mobile: normalized } });
+        if (conflict && conflict.id !== id) {
+          return res.status(409).json({
+            success: false,
+            message: 'Another customer already exists with this mobile number',
+          });
+        }
+      }
+      updateData.mobile = normalized;
+    }
+
+    if (city !== undefined) {
+      const cleanedCity = nonEmptyTrimmed(city);
+      updateData.city = cleanedCity ? cleanedCity.slice(0, 100) : null;
+    }
+    if (email !== undefined) {
+      const cleanedEmail = nonEmptyTrimmed(email);
+      updateData.email = cleanedEmail ? cleanedEmail.slice(0, 150) : null;
+    }
+    if (address !== undefined) {
+      const cleanedAddress = nonEmptyTrimmed(address);
+      updateData.address = cleanedAddress ? cleanedAddress.slice(0, 255) : null;
+    }
+    if (pincode !== undefined) {
+      const cleanedPincode = nonEmptyTrimmed(pincode);
+      updateData.pincode = cleanedPincode ? cleanedPincode.slice(0, 20) : null;
+    }
+    if (notes !== undefined) {
+      const cleanedNotes = nonEmptyTrimmed(notes);
+      updateData.notes = cleanedNotes;
+    }
+
+    const updated = await prisma.customer.update({
+      where: { id },
+      data: updateData,
+    });
+
+    return res.json({ success: true, data: updated });
+  } catch (error: any) {
+    console.error('Update customer error:', error);
+    return res.status(500).json({ success: false, message: error.message || 'Database error' });
+  }
+});
+
+router.delete('/customers/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!UUID_REGEX.test(id)) {
+      return res.status(400).json({ success: false, message: 'Invalid customer ID' });
+    }
+
+    const existing = await prisma.customer.findUnique({ where: { id } });
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Customer not found' });
+    }
+
+    const result = await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
+      const unlinked = await tx.shipment.updateMany({
+        where: { customer_id: id },
+        data: { customer_id: null },
+      });
+      await tx.customer.delete({ where: { id } });
+      return { unlinkedShipmentsCount: unlinked.count };
+    });
+
+    return res.json({
+      success: true,
+      message: 'Customer deleted successfully; historical shipments preserved and unlinked.',
+      data: { unlinkedShipmentsCount: result.unlinkedShipmentsCount },
+      unlinkedShipmentsCount: result.unlinkedShipmentsCount,
+    });
+  } catch (error: any) {
+    console.error('Delete customer error:', error);
+    return res.status(500).json({ success: false, message: error.message || 'Database error' });
+  }
+});
+
+router.post('/customers/merge', async (req, res) => {
+  try {
+    const { primaryCustomerId, secondaryCustomerId } = req.body || {};
+    if (
+      typeof primaryCustomerId !== 'string' ||
+      typeof secondaryCustomerId !== 'string' ||
+      !UUID_REGEX.test(primaryCustomerId) ||
+      !UUID_REGEX.test(secondaryCustomerId)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Valid primaryCustomerId and secondaryCustomerId UUIDs are required.',
+      });
+    }
+
+    if (primaryCustomerId === secondaryCustomerId) {
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot merge a customer into themselves.',
+      });
+    }
+
+    const [primary, secondary] = await Promise.all([
+      prisma.customer.findUnique({ where: { id: primaryCustomerId } }),
+      prisma.customer.findUnique({ where: { id: secondaryCustomerId } }),
+    ]);
+
+    if (!primary || !secondary) {
+      return res.status(404).json({
+        success: false,
+        message: 'One or both customer records were not found.',
+      });
+    }
+
+    const mergedNotes =
+      primary.notes && secondary.notes && primary.notes.trim() !== secondary.notes.trim()
+        ? `${primary.notes.trim()}\n[Merged from ${secondary.name} (${secondary.mobile})]: ${secondary.notes.trim()}`
+        : primary.notes || secondary.notes || null;
+
+    const result = await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
+      const reassigned = await tx.shipment.updateMany({
+        where: { customer_id: secondaryCustomerId },
+        data: { customer_id: primaryCustomerId },
+      });
+
+      const updatedPrimary = await tx.customer.update({
+        where: { id: primaryCustomerId },
+        data: {
+          city: primary.city || secondary.city,
+          email: primary.email || secondary.email,
+          address: primary.address || secondary.address,
+          pincode: primary.pincode || secondary.pincode,
+          notes: mergedNotes,
+        },
+      });
+
+      await tx.customer.delete({ where: { id: secondaryCustomerId } });
+
+      return {
+        customer: updatedPrimary,
+        reassignedShipmentsCount: reassigned.count,
+      };
+    });
+
+    const mergeMessage = `Merged "${secondary.name}" into "${primary.name}" and reassigned ${result.reassignedShipmentsCount} shipment(s).`;
+    return res.json({
+      success: true,
+      message: mergeMessage,
+      data: {
+        ...result,
+        message: mergeMessage,
+      },
+    });
+  } catch (error: any) {
+    console.error('Merge customers error:', error);
+    return res.status(500).json({ success: false, message: error.message || 'Database error' });
   }
 });
 

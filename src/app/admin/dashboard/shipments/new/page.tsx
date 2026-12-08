@@ -18,6 +18,20 @@ import {
   normalizePhoneForDomesticSwitch,
   validateMobileNumber,
 } from '@/lib/phone';
+import { normalizeCustomerMobile } from '@/lib/customer-identity';
+import {
+  CustomerSuggestion,
+  PreviousRecipientSuggestion,
+  CustomerSuggestionDropdown,
+  RecipientSuggestionDropdown,
+  MobileMismatchHint,
+  PreviousRecipientsPanel,
+  SelectedCustomerBadge,
+  searchCustomerSuggestions,
+  searchRecipientSuggestions,
+  lookupCustomerByMobile,
+  fetchCustomerForPrefill,
+} from '@/components/admin/CustomerAutocompleteFields';
 import {
   buildShipmentCreatedShareMessage,
   buildPackingCreatedShareMessage,
@@ -36,14 +50,37 @@ export default function NewShipmentPage() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const quoteId = searchParams.get('quoteId');
+  const customerIdParam = searchParams.get('customerId');
 
   const [loading, setLoading] = useState(false);
   const [fetchingQuote, setFetchingQuote] = useState(!!quoteId);
+  const [fetchingCustomer, setFetchingCustomer] = useState(!!customerIdParam);
   const [error, setError] = useState('');
   const [createdId, setCreatedId] = useState<string | null>(null);
   const [entryType, setEntryType] = useState<'shipment' | 'packing'>('shipment');
   const [sameAsSender, setSameAsSender] = useState(false);
   const [weightUnit, setWeightUnit] = useState<'kg' | 'g'>('kg');
+
+  const [activeAutocompleteField, setActiveAutocompleteField] = useState<
+    'sender_name' | 'sender_phone' | 'packing_name' | 'packing_phone' | null
+  >(null);
+  const [customerSuggestions, setCustomerSuggestions] = useState<CustomerSuggestion[]>([]);
+  const [searchingCustomers, setSearchingCustomers] = useState(false);
+  const [highlightedIndex, setHighlightedIndex] = useState(0);
+  const [activeRecipientField, setActiveRecipientField] = useState<
+    'receiver_name' | 'receiver_phone' | null
+  >(null);
+  const [recipientSuggestions, setRecipientSuggestions] = useState<PreviousRecipientSuggestion[]>([]);
+  const [searchingRecipients, setSearchingRecipients] = useState(false);
+  const [highlightedRecipientIndex, setHighlightedRecipientIndex] = useState(0);
+  const [selectedCustomer, setSelectedCustomer] = useState<CustomerSuggestion | null>(null);
+  const [previousRecipients, setPreviousRecipients] = useState<PreviousRecipientSuggestion[]>([]);
+  const [selectedRecipientKey, setSelectedRecipientKey] = useState<string | null>(null);
+  const [mobileMismatchCustomer, setMobileMismatchCustomer] = useState<CustomerSuggestion | null>(null);
+  const searchSeqRef = useRef(0);
+  const recipientSearchSeqRef = useRef(0);
+  const mobileLookupSeqRef = useRef(0);
+  const loadedCustomerIdRef = useRef<string | null>(null);
 
   const [dbServices, setDbServices] = useState<ServiceItem[]>([]);
   const [dbServiceThrough, setDbServiceThrough] = useState<ServiceItem[]>([]);
@@ -146,6 +183,247 @@ export default function NewShipmentPage() {
         });
     }
   }, [quoteId]);
+
+  const notifyShipmentsChanged = () => {
+    try {
+      sessionStorage.setItem('ksr_shipments_need_refresh', 'true');
+      window.dispatchEvent(new CustomEvent('ksr-shipment-updated'));
+    } catch {}
+    router.refresh();
+  };
+
+  const applyCustomerSelection = (
+    customer: CustomerSuggestion,
+    recipientsOverride?: PreviousRecipientSuggestion[]
+  ) => {
+    const isSavedCustomer = Boolean(customer.id && !customer.id.startsWith('rec:'));
+    const resolvedRecipients = isSavedCustomer ? recipientsOverride ?? customer.recipients ?? [] : [];
+    setSelectedCustomer(isSavedCustomer ? customer : null);
+    setPreviousRecipients(resolvedRecipients);
+    setSelectedRecipientKey(null);
+    setMobileMismatchCustomer(null);
+    setActiveAutocompleteField(null);
+    setCustomerSuggestions([]);
+    setHighlightedIndex(0);
+
+    setFormData((prev) => {
+      const phoneMode =
+        entryType === 'packing'
+          ? 'Packing'
+          : prev.shipment_type === 'Domestic'
+            ? 'Domestic'
+            : 'International';
+      const sanitizedPhone = sanitizeMobileNumberInput(customer.mobile || '', phoneMode);
+      const nextName = customer.name || prev.sender_name;
+      const nextEmail = customer.email || '';
+
+      return {
+        ...prev,
+        sender_name: nextName,
+        sender_phone: sanitizedPhone,
+        sender_email: nextEmail,
+        sender_address: customer.address || '',
+        sender_city: customer.city || prev.sender_city || 'Hyderabad',
+        sender_pincode: customer.pincode || '',
+        ...(sameAsSender
+          ? {
+              receiver_name: nextName,
+              receiver_phone: sanitizedPhone,
+              receiver_email: nextEmail,
+            }
+          : {}),
+      };
+    });
+  };
+
+  const clearSelectedCustomer = () => {
+    setSelectedCustomer(null);
+    setPreviousRecipients([]);
+    setSelectedRecipientKey(null);
+  };
+
+  const handleSelectPreviousRecipient = (rec: PreviousRecipientSuggestion, key: string) => {
+    setSelectedRecipientKey(key);
+    setSameAsSender(false);
+    setActiveRecipientField(null);
+    setRecipientSuggestions([]);
+    setHighlightedRecipientIndex(0);
+    setFormData((prev) => {
+      const phoneMode =
+        prev.shipment_type === 'Domestic'
+          ? 'Domestic'
+          : rec.receiver_phone.startsWith('+') || (rec.country && rec.country !== 'India')
+            ? 'International'
+            : prev.shipment_type || 'Domestic';
+      return {
+        ...prev,
+        receiver_name: rec.receiver_name || '',
+        receiver_phone: sanitizeMobileNumberInput(rec.receiver_phone || '', phoneMode),
+        receiver_email: rec.receiver_email || '',
+        receiver_address: rec.receiver_address || '',
+        receiver_city: rec.receiver_city || '',
+        receiver_pincode: rec.receiver_pincode || '',
+      };
+    });
+  };
+
+  useEffect(() => {
+    if (!customerIdParam) {
+      setFetchingCustomer(false);
+      return;
+    }
+    if (loadedCustomerIdRef.current === customerIdParam) return;
+    loadedCustomerIdRef.current = customerIdParam;
+
+    setFetchingCustomer(true);
+    fetchCustomerForPrefill(customerIdParam)
+      .then((res) => {
+        if (!res) {
+          setError('Saved customer not found for pre-fill');
+          return;
+        }
+        applyCustomerSelection(res.customer, res.recipients);
+      })
+      .catch((err) => {
+        console.error('Customer prefill error:', err);
+        setError('Failed to load customer details for pre-fill');
+      })
+      .finally(() => {
+        setFetchingCustomer(false);
+      });
+  }, [customerIdParam]);
+
+  useEffect(() => {
+    if (!activeAutocompleteField) return;
+    const isPhoneField =
+      activeAutocompleteField === 'sender_phone' || activeAutocompleteField === 'packing_phone';
+    const rawQuery = isPhoneField ? formData.sender_phone : formData.sender_name;
+    const query = rawQuery.trim();
+
+    if (query.length < 1) {
+      searchSeqRef.current += 1;
+      setCustomerSuggestions([]);
+      setSearchingCustomers(false);
+      setHighlightedIndex(0);
+      return;
+    }
+
+    const seq = ++searchSeqRef.current;
+    const timer = setTimeout(async () => {
+      setSearchingCustomers(true);
+      try {
+        const list = await searchCustomerSuggestions(query, 8);
+        if (seq !== searchSeqRef.current) return;
+        setCustomerSuggestions(list);
+        setHighlightedIndex(0);
+      } catch {
+        if (seq === searchSeqRef.current) {
+          setCustomerSuggestions([]);
+        }
+      } finally {
+        if (seq === searchSeqRef.current) {
+          setSearchingCustomers(false);
+        }
+      }
+    }, 140);
+
+    return () => clearTimeout(timer);
+  }, [activeAutocompleteField, formData.sender_name, formData.sender_phone]);
+
+  useEffect(() => {
+    if (!activeRecipientField) return;
+    const rawQuery =
+      activeRecipientField === 'receiver_phone'
+        ? formData.receiver_phone
+        : formData.receiver_name;
+    const query = rawQuery.trim();
+    const queryLower = query.toLowerCase();
+
+    if (query.length < 1) {
+      recipientSearchSeqRef.current += 1;
+      setRecipientSuggestions([]);
+      setSearchingRecipients(false);
+      setHighlightedRecipientIndex(0);
+      return;
+    }
+
+    const matchesLocal = previousRecipients.filter((r) => {
+      return (
+        r.receiver_name.toLowerCase().includes(queryLower) ||
+        r.receiver_phone.toLowerCase().includes(queryLower) ||
+        r.receiver_city.toLowerCase().includes(queryLower)
+      );
+    });
+
+    if (matchesLocal.length > 0) {
+      setRecipientSuggestions(matchesLocal);
+      setHighlightedRecipientIndex(0);
+    }
+
+    const seq = ++recipientSearchSeqRef.current;
+    const timer = setTimeout(async () => {
+      setSearchingRecipients(true);
+      try {
+        const remoteList = await searchRecipientSuggestions(query, 8);
+        if (seq !== recipientSearchSeqRef.current) return;
+
+        const seen = new Set<string>();
+        const merged: PreviousRecipientSuggestion[] = [];
+        for (const r of [...matchesLocal, ...remoteList]) {
+          const dedupeKey = `${r.receiver_name.toLowerCase()}|${
+            normalizeCustomerMobile(r.receiver_phone) || r.receiver_phone
+          }`;
+          if (seen.has(dedupeKey)) continue;
+          seen.add(dedupeKey);
+          merged.push(r);
+        }
+
+        setRecipientSuggestions(merged.slice(0, 8));
+        setHighlightedRecipientIndex(0);
+      } catch {
+        if (seq === recipientSearchSeqRef.current) {
+          setRecipientSuggestions(matchesLocal);
+        }
+      } finally {
+        if (seq === recipientSearchSeqRef.current) {
+          setSearchingRecipients(false);
+        }
+      }
+    }, 140);
+
+    return () => clearTimeout(timer);
+  }, [activeRecipientField, formData.receiver_name, formData.receiver_phone, previousRecipients]);
+
+  useEffect(() => {
+    const normalizedTyped = normalizeCustomerMobile(formData.sender_phone);
+    if (normalizedTyped.length < 10) {
+      setMobileMismatchCustomer(null);
+      return;
+    }
+
+    if (
+      selectedCustomer &&
+      normalizeCustomerMobile(selectedCustomer.mobile) === normalizedTyped
+    ) {
+      setMobileMismatchCustomer(null);
+      return;
+    }
+
+    const seq = ++mobileLookupSeqRef.current;
+    const timer = setTimeout(async () => {
+      try {
+        const match = await lookupCustomerByMobile(normalizedTyped);
+        if (seq !== mobileLookupSeqRef.current) return;
+        setMobileMismatchCustomer(match);
+      } catch {
+        if (seq === mobileLookupSeqRef.current) {
+          setMobileMismatchCustomer(null);
+        }
+      }
+    }, 280);
+
+    return () => clearTimeout(timer);
+  }, [formData.sender_phone, selectedCustomer]);
 
   useEffect(() => {
     if (entryType !== 'shipment') return;
@@ -275,6 +553,65 @@ export default function NewShipmentPage() {
     if (sameAsSender && (name === 'receiver_name' || name === 'receiver_phone' || name === 'receiver_email')) {
       setSameAsSender(false);
     }
+
+    if (selectedRecipientKey && name.startsWith('receiver_')) {
+      setSelectedRecipientKey(null);
+    }
+
+    if (
+      name === 'sender_phone' &&
+      selectedCustomer &&
+      normalizeCustomerMobile(value) !== normalizeCustomerMobile(selectedCustomer.mobile)
+    ) {
+      clearSelectedCustomer();
+    }
+  };
+
+  const handleCustomerFieldKeyDown = (
+    e: React.KeyboardEvent<HTMLInputElement>,
+    field: 'sender_name' | 'sender_phone' | 'packing_name' | 'packing_phone'
+  ) => {
+    if (activeAutocompleteField !== field || customerSuggestions.length === 0) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setHighlightedIndex((prev) => (prev + 1) % customerSuggestions.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setHighlightedIndex((prev) => (prev - 1 + customerSuggestions.length) % customerSuggestions.length);
+    } else if (e.key === 'Enter') {
+      const picked = customerSuggestions[highlightedIndex];
+      if (picked) {
+        e.preventDefault();
+        applyCustomerSelection(picked);
+      }
+    } else if (e.key === 'Escape') {
+      setActiveAutocompleteField(null);
+    }
+  };
+
+  const handleRecipientFieldKeyDown = (
+    e: React.KeyboardEvent<HTMLInputElement>,
+    field: 'receiver_name' | 'receiver_phone'
+  ) => {
+    if (activeRecipientField !== field || recipientSuggestions.length === 0) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setHighlightedRecipientIndex((prev) => (prev + 1) % recipientSuggestions.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setHighlightedRecipientIndex(
+        (prev) => (prev - 1 + recipientSuggestions.length) % recipientSuggestions.length
+      );
+    } else if (e.key === 'Enter') {
+      const picked = recipientSuggestions[highlightedRecipientIndex];
+      if (picked) {
+        e.preventDefault();
+        const key = `${picked.receiver_name.toLowerCase()}|${picked.receiver_phone}`;
+        handleSelectPreviousRecipient(picked, key);
+      }
+    } else if (e.key === 'Escape') {
+      setActiveRecipientField(null);
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -318,6 +655,7 @@ export default function NewShipmentPage() {
           sender_phone: formData.sender_phone?.trim() || null,
         });
         const resData = res as any;
+        notifyShipmentsChanged();
         setCreatedId(resData.data?.tracking_id || resData.tracking_id || 'SUCCESS');
       } catch (err: unknown) {
         setError(err instanceof Error ? err.message : 'Failed to record packing');
@@ -405,6 +743,7 @@ export default function NewShipmentPage() {
         source_quote_id: formData.source_quote_id || null
       });
       const resData = res as any;
+      notifyShipmentsChanged();
       setCreatedId(resData.data?.tracking_id || resData.tracking_id);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to create shipment');
@@ -447,7 +786,10 @@ export default function NewShipmentPage() {
         <div className="flex flex-col items-center gap-4">
           <div className="flex flex-wrap justify-center gap-4">
             <button 
-              onClick={() => router.push('/admin/dashboard/shipments')}
+              onClick={() => {
+                router.refresh();
+                router.push('/admin/dashboard/shipments');
+              }}
               className="rounded-xl bg-white px-6 py-3 text-sm font-semibold text-gray-700 border border-gray-200 hover:bg-gray-50 transition-colors"
             >
               Back to Shipments
@@ -460,6 +802,9 @@ export default function NewShipmentPage() {
                 manualOverrideTrackingRef.current = null;
                 setDetectedMatches([]);
                 setAutoDetectedForTracking(null);
+                clearSelectedCustomer();
+                setMobileMismatchCustomer(null);
+                setCustomerSuggestions([]);
                 setFormData((prev) => ({
                   ...prev,
                   official_tracking_id: '',
@@ -470,7 +815,10 @@ export default function NewShipmentPage() {
                   miscellaneous_charges: '',
                   sender_name: '',
                   sender_phone: '',
+                  sender_email: '',
+                  sender_address: '',
                   sender_city: 'Hyderabad',
+                  sender_pincode: '',
                   weight: '',
                   num_packages: '',
                   ...getCurrentBookedDateTime(),
@@ -567,6 +915,28 @@ export default function NewShipmentPage() {
         </div>
       )}
 
+      {fetchingCustomer && (
+        <div className="p-4 rounded-xl bg-orange-50 text-orange-700 border border-orange-100 font-medium flex items-center gap-2">
+          <RefreshCw className="w-4 h-4 animate-spin" /> Loading saved customer details...
+        </div>
+      )}
+
+      {customerIdParam && selectedCustomer && !fetchingCustomer && (
+        <div className="p-4 rounded-xl bg-emerald-50 text-emerald-800 border border-emerald-200 font-medium flex items-center justify-between gap-3">
+          <span>
+            Pre-filled sender details for <strong>{selectedCustomer.name}</strong> ({selectedCustomer.mobile}).
+            {previousRecipients.length > 0 && ` ${previousRecipients.length} previous recipient${previousRecipients.length === 1 ? '' : 's'} available below.`}
+          </span>
+          <button
+            type="button"
+            onClick={clearSelectedCustomer}
+            className="text-xs font-semibold text-emerald-700 hover:text-emerald-900 underline underline-offset-2 shrink-0 cursor-pointer"
+          >
+            Unlink
+          </button>
+        </div>
+      )}
+
       {formData.source_quote_id && !fetchingQuote && (
         <div className="p-4 rounded-xl bg-green-50 text-green-700 border border-green-200 font-medium">
           Creating shipment from Quote #{quoteId}. Upon successful creation, the quote will be automatically Closed.
@@ -645,21 +1015,35 @@ export default function NewShipmentPage() {
                   />
                 </div>
 
-                <div>
+                <div className="relative">
                   <label className="block text-sm font-medium text-gray-700 mb-2">
                     Customer Name
                   </label>
                   <input
                     type="text"
                     name="sender_name"
-                    placeholder="Enter customer name"
+                    autoComplete="off"
                     value={formData.sender_name}
+                    onFocus={() => setActiveAutocompleteField('packing_name')}
+                    onBlur={() => setActiveAutocompleteField((prev) => (prev === 'packing_name' ? null : prev))}
+                    onKeyDown={(e) => handleCustomerFieldKeyDown(e, 'packing_name')}
                     onChange={handleChange}
                     className="w-full rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all text-gray-900"
                   />
+                  <CustomerSuggestionDropdown
+                    open={
+                      activeAutocompleteField === 'packing_name' &&
+                      formData.sender_name.trim().length >= 1
+                    }
+                    loading={searchingCustomers}
+                    suggestions={customerSuggestions}
+                    highlightedIndex={highlightedIndex}
+                    onHighlight={setHighlightedIndex}
+                    onSelect={applyCustomerSelection}
+                  />
                 </div>
 
-                <div>
+                <div className="relative">
                   <label className="block text-sm font-medium text-gray-700 mb-2">
                     Contact Number
                   </label>
@@ -668,13 +1052,37 @@ export default function NewShipmentPage() {
                     inputMode="numeric"
                     maxLength={10}
                     name="sender_phone"
-                    placeholder="10-digit mobile number"
+                    autoComplete="off"
                     value={formData.sender_phone}
+                    onFocus={() => setActiveAutocompleteField('packing_phone')}
+                    onBlur={() => setActiveAutocompleteField((prev) => (prev === 'packing_phone' ? null : prev))}
+                    onKeyDown={(e) => handleCustomerFieldKeyDown(e, 'packing_phone')}
                     onChange={handleChange}
                     className="w-full rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all text-gray-900"
                   />
+                  <CustomerSuggestionDropdown
+                    open={
+                      activeAutocompleteField === 'packing_phone' &&
+                      formData.sender_phone.trim().length >= 1
+                    }
+                    loading={searchingCustomers}
+                    suggestions={customerSuggestions}
+                    highlightedIndex={highlightedIndex}
+                    onHighlight={setHighlightedIndex}
+                    onSelect={applyCustomerSelection}
+                  />
                 </div>
               </div>
+              {!customerIdParam && selectedCustomer && (
+                <div className="mt-4">
+                  <SelectedCustomerBadge customer={selectedCustomer} onClear={clearSelectedCustomer} />
+                </div>
+              )}
+              <MobileMismatchHint
+                matchedCustomer={mobileMismatchCustomer}
+                currentSenderName={formData.sender_name}
+                onUseSavedCustomer={applyCustomerSelection}
+              />
             </div>
 
             <div className="bg-white rounded-3xl p-6 sm:p-8 border border-gray-100 shadow-sm space-y-6">
@@ -910,24 +1318,62 @@ export default function NewShipmentPage() {
               {/* Sender Info */}
               <div className="bg-white rounded-3xl p-6 sm:p-8 border border-gray-100 shadow-sm">
                 <h2 className="text-lg font-semibold text-gray-900 mb-6">Sender Details</h2>
+                {!customerIdParam && (
+                  <SelectedCustomerBadge customer={selectedCustomer} onClear={clearSelectedCustomer} />
+                )}
                 <div className="space-y-4">
-                  <div>
+                  <div className="relative">
                     <label className="block text-sm font-medium text-gray-700 mb-2">Name <span className="text-red-500">*</span></label>
-                    <input required name="sender_name" value={formData.sender_name} onChange={handleChange} className="w-full rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all" />
+                    <input
+                      required
+                      autoComplete="off"
+                      name="sender_name"
+                      value={formData.sender_name}
+                      onFocus={() => setActiveAutocompleteField('sender_name')}
+                      onBlur={() => setActiveAutocompleteField((prev) => (prev === 'sender_name' ? null : prev))}
+                      onKeyDown={(e) => handleCustomerFieldKeyDown(e, 'sender_name')}
+                      onChange={handleChange}
+                      className="w-full rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all"
+                    />
+                    <CustomerSuggestionDropdown
+                      open={
+                        activeAutocompleteField === 'sender_name' &&
+                        formData.sender_name.trim().length >= 1
+                      }
+                      loading={searchingCustomers}
+                      suggestions={customerSuggestions}
+                      highlightedIndex={highlightedIndex}
+                      onHighlight={setHighlightedIndex}
+                      onSelect={applyCustomerSelection}
+                    />
                   </div>
                   <div className="grid grid-cols-2 gap-4">
-                    <div>
+                    <div className="relative">
                       <label className="block text-sm font-medium text-gray-700 mb-2">Phone <span className="text-red-500">*</span></label>
                       <input
                         required
                         type="tel"
+                        autoComplete="off"
                         inputMode={formData.shipment_type === 'Domestic' ? 'numeric' : 'tel'}
                         maxLength={formData.shipment_type === 'Domestic' ? 10 : 16}
-                        placeholder={formData.shipment_type === 'Domestic' ? '10-digit mobile number' : 'Mobile number'}
                         name="sender_phone"
                         value={formData.sender_phone}
+                        onFocus={() => setActiveAutocompleteField('sender_phone')}
+                        onBlur={() => setActiveAutocompleteField((prev) => (prev === 'sender_phone' ? null : prev))}
+                        onKeyDown={(e) => handleCustomerFieldKeyDown(e, 'sender_phone')}
                         onChange={handleChange}
                         className="w-full rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all"
+                      />
+                      <CustomerSuggestionDropdown
+                        open={
+                          activeAutocompleteField === 'sender_phone' &&
+                          formData.sender_phone.trim().length >= 1
+                        }
+                        loading={searchingCustomers}
+                        suggestions={customerSuggestions}
+                        highlightedIndex={highlightedIndex}
+                        onHighlight={setHighlightedIndex}
+                        onSelect={applyCustomerSelection}
                       />
                     </div>
                     <div>
@@ -935,6 +1381,11 @@ export default function NewShipmentPage() {
                       <input type="email" name="sender_email" value={formData.sender_email} onChange={handleChange} className="w-full rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all" />
                     </div>
                   </div>
+                  <MobileMismatchHint
+                    matchedCustomer={mobileMismatchCustomer}
+                    currentSenderName={formData.sender_name}
+                    onUseSavedCustomer={applyCustomerSelection}
+                  />
                   <div>
                     <label className="block text-sm font-medium text-gray-700 mb-2">Address</label>
                     <input name="sender_address" value={formData.sender_address} onChange={handleChange} className="w-full rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all" />
@@ -957,24 +1408,65 @@ export default function NewShipmentPage() {
               {/* Receiver Info */}
               <div className="bg-white rounded-3xl p-6 sm:p-8 border border-gray-100 shadow-sm">
                 <h2 className="text-lg font-semibold text-gray-900 mb-6">Receiver Details</h2>
+                <PreviousRecipientsPanel
+                  customerName={selectedCustomer?.name || formData.sender_name}
+                  recipients={previousRecipients}
+                  selectedRecipientKey={selectedRecipientKey}
+                  onSelectRecipient={handleSelectPreviousRecipient}
+                />
                 <div className="space-y-4">
-                  <div>
+                  <div className="relative">
                     <label className="block text-sm font-medium text-gray-700 mb-2">Name <span className="text-red-500">*</span></label>
-                    <input required name="receiver_name" value={formData.receiver_name} onChange={handleChange} className="w-full rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all" />
+                    <input
+                      required
+                      autoComplete="off"
+                      name="receiver_name"
+                      value={formData.receiver_name}
+                      onFocus={() => setActiveRecipientField('receiver_name')}
+                      onBlur={() => setActiveRecipientField((prev) => (prev === 'receiver_name' ? null : prev))}
+                      onKeyDown={(e) => handleRecipientFieldKeyDown(e, 'receiver_name')}
+                      onChange={handleChange}
+                      className="w-full rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all"
+                    />
+                    <RecipientSuggestionDropdown
+                      open={
+                        activeRecipientField === 'receiver_name' &&
+                        formData.receiver_name.trim().length >= 1
+                      }
+                      loading={searchingRecipients}
+                      suggestions={recipientSuggestions}
+                      highlightedIndex={highlightedRecipientIndex}
+                      onHighlight={setHighlightedRecipientIndex}
+                      onSelect={handleSelectPreviousRecipient}
+                    />
                   </div>
                   <div className="grid grid-cols-2 gap-4">
-                    <div>
+                    <div className="relative">
                       <label className="block text-sm font-medium text-gray-700 mb-2">Phone <span className="text-red-500">*</span></label>
                       <input
                         required
                         type="tel"
+                        autoComplete="off"
                         inputMode={formData.shipment_type === 'Domestic' ? 'numeric' : 'tel'}
                         maxLength={formData.shipment_type === 'Domestic' ? 10 : 16}
-                        placeholder={formData.shipment_type === 'Domestic' ? '10-digit mobile number' : 'Mobile number'}
                         name="receiver_phone"
                         value={formData.receiver_phone}
+                        onFocus={() => setActiveRecipientField('receiver_phone')}
+                        onBlur={() => setActiveRecipientField((prev) => (prev === 'receiver_phone' ? null : prev))}
+                        onKeyDown={(e) => handleRecipientFieldKeyDown(e, 'receiver_phone')}
                         onChange={handleChange}
                         className="w-full rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all"
+                      />
+                      <RecipientSuggestionDropdown
+                        open={
+                          activeRecipientField === 'receiver_phone' &&
+                          formData.receiver_phone.trim().length >= 1
+                        }
+                        loading={searchingRecipients}
+                        suggestions={recipientSuggestions}
+                        highlightedIndex={highlightedRecipientIndex}
+                        onHighlight={setHighlightedRecipientIndex}
+                        onSelect={handleSelectPreviousRecipient}
                       />
                     </div>
                     <div>

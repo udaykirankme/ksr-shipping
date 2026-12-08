@@ -15,6 +15,7 @@ import {
   FileText,
   MessageSquare,
   Bell,
+  AlertTriangle,
   BarChart3,
   Settings,
   LogOut,
@@ -29,6 +30,7 @@ const navigation = [
   { name: "Quote Requests", href: "/admin/dashboard/quotations", icon: FileText },
   { name: "Contact Messages", href: "/admin/dashboard/messages", icon: MessageSquare },
   { name: "Notifications", href: "/admin/dashboard/notifications", icon: Bell },
+  { name: "Alerts", href: "/admin/dashboard/alerts", icon: AlertTriangle },
   { name: "Reports", href: "/admin/dashboard/reports", icon: BarChart3 },
 ];
 
@@ -64,7 +66,7 @@ function SidebarContent({
   onLogout: () => void;
   showCloseButton?: boolean;
   onClose?: () => void;
-  counts?: { unreadQuotes: number; unreadContacts: number; };
+  counts?: { unreadQuotes: number; unreadContacts: number; unreadAlerts?: number; };
   collapsed?: boolean;
   onToggleCollapse?: () => void;
 }) {
@@ -76,12 +78,13 @@ function SidebarContent({
     let badgeCount = 0;
     if (item.name === "Quote Requests") badgeCount = counts?.unreadQuotes || 0;
     if (item.name === "Contact Messages") badgeCount = counts?.unreadContacts || 0;
+    if (item.name === "Alerts") badgeCount = counts?.unreadAlerts || 0;
 
     return (
       <Link
         key={item.name}
         href={item.href}
-        prefetch={true}
+        prefetch={false}
         onClick={onNavigate}
         className={cn(
           "group flex items-center rounded-xl py-2.5 text-sm font-medium transition-all duration-200 relative overflow-hidden",
@@ -198,7 +201,7 @@ export function Sidebar({ mobileOpen = false, onMobileClose, desktopCollapsed = 
   const router = useRouter();
   const isMounted = useRef(false);
   const prevPathnameRef = useRef(pathname);
-  const [counts, setCounts] = useState({ unreadQuotes: 0, unreadContacts: 0 });
+  const [counts, setCounts] = useState({ unreadQuotes: 0, unreadContacts: 0, unreadAlerts: 0 });
   const [isHovered, setIsHovered] = useState(false);
   const [showLogoutModal, setShowLogoutModal] = useState(false);
   
@@ -237,12 +240,23 @@ export function Sidebar({ mobileOpen = false, onMobileClose, desktopCollapsed = 
         pollCounts();
       }
     };
+    const handleAlertsUpdated = (event: Event) => {
+      notificationService.invalidateCache();
+      const customEvent = event as CustomEvent<{ unreadAlerts?: number }>;
+      if (typeof customEvent.detail?.unreadAlerts === 'number' && isMounted.current) {
+        const nextUnread = customEvent.detail.unreadAlerts;
+        setCounts(prev => ({ ...prev, unreadAlerts: nextUnread }));
+      }
+      fetchCounts();
+    };
     document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('ksr-alerts-updated', handleAlertsUpdated);
     
     return () => {
       isMounted.current = false;
       clearInterval(intervalId);
       document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('ksr-alerts-updated', handleAlertsUpdated);
     };
   }, []);
 

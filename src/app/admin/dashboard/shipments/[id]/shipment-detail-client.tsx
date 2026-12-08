@@ -288,6 +288,34 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
   const [timelineHeight, setTimelineHeight] = useState<number | null>(null);
 
   useEffect(() => {
+    let active = true;
+    shipmentService.getShipment(shipmentId)
+      .then((fresh: any) => {
+        if (!active || !fresh) return;
+        setShipment(fresh);
+        if (!isEditing && !isEditingFinancials) {
+          setFormData((prev: any) => ({
+            ...prev,
+            ...fresh,
+            estimated_delivery: fresh.estimated_delivery ? toBusinessDateInput(fresh.estimated_delivery) : '',
+            miscellaneous_charges:
+              fresh.miscellaneous_charges && Number(fresh.miscellaneous_charges) > 0
+                ? fresh.miscellaneous_charges
+                : '',
+            booked_time: fresh.booked_date ? toBusinessTimeInput(fresh.booked_date) : '',
+          }));
+        }
+      })
+      .catch(() => {
+        // Keep SSR initialData if silent background sync fails
+      });
+    return () => {
+      active = false;
+    };
+    // Intentionally run once on mount to bypass stale Next.js Client Router Cache
+  }, [shipmentId]);
+
+  useEffect(() => {
     setSnoozedKeys(getSnoozedAlertKeys());
     Promise.all([
       ServicesApi.getServices().catch(() => []),
@@ -1154,6 +1182,7 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
     try {
       setLoading(true);
       await shipmentService.deleteShipment(shipmentId);
+      notifyShipmentsChanged();
       router.push('/admin/dashboard/shipments');
     } catch (err: unknown) {
       alert((err as Error).message || 'Failed to delete shipment');
@@ -1287,7 +1316,7 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
       {/* Header */}
       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
         <div className="flex items-start sm:items-center gap-3 sm:gap-4 w-full sm:w-auto">
-          <Link href="/admin/dashboard/shipments" onClick={() => router.refresh()} className="shrink-0 mt-1 sm:mt-0 p-2 hover:bg-gray-100 rounded-full transition-colors">
+          <Link href="/admin/dashboard/shipments" prefetch={false} onClick={() => router.refresh()} className="shrink-0 mt-1 sm:mt-0 p-2 hover:bg-gray-100 rounded-full transition-colors">
             <ArrowLeft className="w-5 h-5 text-gray-600" />
           </Link>
           <div className="min-w-0">

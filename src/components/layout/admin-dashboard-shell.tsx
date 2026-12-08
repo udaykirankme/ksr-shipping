@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Sidebar } from "@/components/layout/sidebar";
 import { Header } from "@/components/layout/header";
 import { ConfirmProvider } from "@/components/ui/confirm-modal";
+import { AdminAlertsPopup } from "@/components/admin/AdminAlertsPopup";
 
 export function AdminDashboardShell({ children }: { children: React.ReactNode }) {
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
@@ -61,6 +62,7 @@ export function AdminDashboardShell({ children }: { children: React.ReactNode })
             <div className="relative z-10 w-full h-full">{children}</div>
           </main>
         </div>
+        <AdminAlertsPopup />
       </div>
     </ConfirmProvider>
   );

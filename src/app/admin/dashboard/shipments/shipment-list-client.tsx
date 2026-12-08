@@ -3,7 +3,7 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Plus, Search, Filter, RefreshCw, ArchiveRestore, Trash2, Download, History, Calendar, X, AlertTriangle } from "lucide-react";
+import { Plus, Search, RefreshCw, Trash2, Download, Calendar, X, AlertTriangle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -80,8 +80,6 @@ export function ShipmentListClient({
   };
 
   const [statusFilter, setStatusFilter] = useState(getInitialFilter);
-  const [isActiveFilter, setIsActiveFilter] = useState(true);
-  const [olderThan31Days, setOlderThan31Days] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [navigatingId, setNavigatingId] = useState<string | null>(null);
   const exportRef = useRef<HTMLDivElement | null>(null);
@@ -91,7 +89,9 @@ export function ShipmentListClient({
   const hasMore = shipments.length < total;
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  const skipInitialFetch = useRef(hasInitialData);
+  const fetchSeqRef = useRef(0);
+  const initialMountRef = useRef(true);
+  const prevInitialShipmentsRef = useRef(initialShipments);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const [trackingAlerts, setTrackingAlerts] = useState<TrackingAlertItem[]>([]);
@@ -134,8 +134,7 @@ export function ShipmentListClient({
     const params: Record<string, string | number | boolean> = {
       page: targetPage,
       limit,
-      isActive: isActiveFilter,
-      olderThan31Days,
+      isActive: true,
     };
     if (debouncedSearch) params.search = debouncedSearch;
     if (statusFilter) {
@@ -146,7 +145,7 @@ export function ShipmentListClient({
       }
     }
     return params;
-  }, [isActiveFilter, olderThan31Days, debouncedSearch, statusFilter]);
+  }, [debouncedSearch, statusFilter]);
 
   useEffect(() => {
     setNavigatingId(null);
@@ -179,61 +178,100 @@ export function ShipmentListClient({
   }, [search]);
 
   useEffect(() => {
+    if (prevInitialShipmentsRef.current === initialShipments) return;
+    prevInitialShipmentsRef.current = initialShipments;
+    if (!debouncedSearch && !statusFilter && page === 1) {
+      setShipments(initialShipments);
+      setTotal(initialTotal);
+      setError(initialError);
+    }
+  }, [initialShipments, initialTotal, initialError, debouncedSearch, statusFilter, page]);
+
+  useEffect(() => {
+    const syncFreshList = (forceRefreshRouter = false) => {
+      try {
+        sessionStorage.removeItem('ksr_shipments_need_refresh');
+      } catch {}
+      if (forceRefreshRouter) {
+        router.refresh();
+      }
+      const seq = ++fetchSeqRef.current;
+      shipmentService.getShipments(buildFetchParams(1))
+        .then((data: any) => {
+          if (seq !== fetchSeqRef.current) return;
+          if (data?.shipments) {
+            setShipments(data.shipments);
+            setTotal(data.total || 0);
+            setPage(1);
+            setError(null);
+          }
+        })
+        .catch((err) => console.error('Silent refresh failed:', err));
+    };
+
     const checkRefreshNeeded = () => {
       try {
         if (sessionStorage.getItem('ksr_shipments_need_refresh') === 'true') {
-          sessionStorage.removeItem('ksr_shipments_need_refresh');
-          router.refresh();
-          shipmentService.getShipments(buildFetchParams(1))
-            .then((data: any) => {
-              if (data?.shipments) {
-                setShipments(data.shipments);
-                setTotal(data.total || 0);
-              }
-            })
-            .catch((err) => console.error('Silent refresh failed:', err));
+          syncFreshList(true);
         }
       } catch {}
     };
-
-    checkRefreshNeeded();
 
     const handleFocus = () => checkRefreshNeeded();
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') checkRefreshNeeded();
     };
-    const handleCustomSync = () => checkRefreshNeeded();
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        syncFreshList(true);
+      } else {
+        checkRefreshNeeded();
+      }
+    };
+    const handleCustomSync = () => syncFreshList(true);
 
     window.addEventListener('focus', handleFocus);
     document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('pageshow', handlePageShow);
     window.addEventListener('ksr-shipment-updated', handleCustomSync);
 
     return () => {
       window.removeEventListener('focus', handleFocus);
       document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pageshow', handlePageShow);
       window.removeEventListener('ksr-shipment-updated', handleCustomSync);
     };
   }, [buildFetchParams, router]);
+
   useEffect(() => {
     let mounted = true;
+    const seq = ++fetchSeqRef.current;
+    const hadDirtyFlag = (() => {
+      try {
+        if (sessionStorage.getItem('ksr_shipments_need_refresh') === 'true') {
+          sessionStorage.removeItem('ksr_shipments_need_refresh');
+          return true;
+        }
+      } catch {}
+      return false;
+    })();
 
-    if (
-      skipInitialFetch.current &&
-      !debouncedSearch &&
-      !statusFilter &&
-      isActiveFilter &&
-      !olderThan31Days
-    ) {
-      skipInitialFetch.current = false;
-      return;
+    if (hadDirtyFlag) {
+      router.refresh();
     }
 
+    const isSilentInitialSync =
+      initialMountRef.current && hasInitialData && !debouncedSearch && !statusFilter;
+    initialMountRef.current = false;
+
     const fetchData = async () => {
-      setLoading(true);
+      if (!isSilentInitialSync) {
+        setLoading(true);
+      }
       setError(null);
       try {
         const data = await shipmentService.getShipments(buildFetchParams(1));
-        if (mounted) {
+        if (mounted && seq === fetchSeqRef.current) {
           const resData = data as any;
           setShipments(resData.shipments || []);
           setTotal(resData.total || 0);
@@ -241,15 +279,21 @@ export function ShipmentListClient({
         }
       } catch (err: any) {
         console.error(err);
-        if (mounted) setError(err?.message || "Failed to load shipments");
+        if (mounted && seq === fetchSeqRef.current && !isSilentInitialSync) {
+          setError(err?.message || "Failed to load shipments");
+        }
       } finally {
-        if (mounted) setLoading(false);
+        if (mounted && seq === fetchSeqRef.current && !isSilentInitialSync) {
+          setLoading(false);
+        }
       }
     };
-    
+
     fetchData();
-    return () => { mounted = false; };
-  }, [statusFilter, isActiveFilter, olderThan31Days, debouncedSearch, buildFetchParams]);
+    return () => {
+      mounted = false;
+    };
+  }, [statusFilter, debouncedSearch, buildFetchParams, hasInitialData, router]);
 
   const loadMore = useCallback(async () => {
     if (loading || loadingMore || !hasMore) return;
@@ -386,7 +430,7 @@ const handleStatusFilterChange = (val: string) => {
       }
 
       const exportParams: Record<string, string | number | boolean> = {
-        isActive: isActiveFilter,
+        isActive: true,
         startDate: startDate.toISOString(),
         endDate: endDate.toISOString(),
       };
@@ -445,31 +489,6 @@ const handleStatusFilterChange = (val: string) => {
               <span className="sm:hidden">Alerts</span>
             </Button>
           ) : null}
-          <Button 
-            variant="outline" 
-            size="sm"
-            onClick={() => setIsActiveFilter(!isActiveFilter)} 
-            className="gap-1.5 shrink-0 h-9 sm:h-10 px-3 sm:px-4 text-xs sm:text-sm"
-            title={isActiveFilter ? "Viewing Active shipments. Click to view inactive." : "Viewing Inactive shipments. Click to view active."}
-          >
-            {isActiveFilter ? <ArchiveRestore className="w-4 h-4 shrink-0" /> : <Filter className="w-4 h-4 shrink-0" />}
-            <span className="hidden xl:inline">{isActiveFilter ? 'View Inactive' : 'View Active'}</span>
-            <span className="hidden sm:inline xl:hidden">{isActiveFilter ? 'Inactive' : 'Active'}</span>
-            <span className="sm:hidden">{isActiveFilter ? 'Inactive' : 'Active'}</span>
-          </Button>
-
-          <Button 
-            variant={olderThan31Days ? "default" : "outline"}
-            size="sm"
-            onClick={() => { setOlderThan31Days(!olderThan31Days); setPage(1); }} 
-            className={`gap-1.5 shrink-0 h-9 sm:h-10 px-3 sm:px-4 text-xs sm:text-sm ${olderThan31Days ? 'bg-orange-500 hover:bg-orange-600 text-white border-transparent' : ''}`}
-            title="Toggle shipments older than 31 days"
-          >
-            <History className="w-4 h-4 shrink-0" />
-            <span className="hidden xl:inline">Older than 31 days</span>
-            <span className="hidden sm:inline xl:hidden">&gt; 31d</span>
-            <span className="sm:hidden">&gt; 31d</span>
-          </Button>
 
           <Button 
             variant="outline" 

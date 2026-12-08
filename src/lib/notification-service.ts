@@ -36,6 +36,7 @@ interface UnreadCounts {
   unreadCount: number;
   unreadQuotes: number;
   unreadContacts: number;
+  unreadAlerts: number;
 }
 
 let cachedUnreadCounts: UnreadCounts | null = null;
@@ -69,12 +70,20 @@ export const notificationService = {
           unreadCount: resData?.unreadCount ?? 0,
           unreadQuotes: resData?.unreadQuotes ?? 0,
           unreadContacts: resData?.unreadContacts ?? 0,
+          unreadAlerts: resData?.unreadAlerts ?? 0,
         };
         cachedUnreadCounts = result;
         lastUnreadFetchTime = Date.now();
         return result;
       } catch {
-        return cachedUnreadCounts || { unreadCount: 0, unreadQuotes: 0, unreadContacts: 0 };
+        return (
+          cachedUnreadCounts || {
+            unreadCount: 0,
+            unreadQuotes: 0,
+            unreadContacts: 0,
+            unreadAlerts: 0,
+          }
+        );
       } finally {
         inFlightUnreadPromise = null;
       }
