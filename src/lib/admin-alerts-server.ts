@@ -279,7 +279,14 @@ export async function loadAdminAlertsOverview(): Promise<AdminAlertsOverview> {
     const officialId = (s.official_tracking_id || "").trim();
     if (!officialId) continue;
     const statusLower = (s.current_status || "").trim().toLowerCase();
-    if (statusLower === "delivered" || isCancelledOrReturnedStatus(s.current_status)) {
+    const hasDeliveredEvent = (s.history || []).some(
+      (h) => (h.status || "").trim().toLowerCase() === "delivered"
+    );
+    if (
+      statusLower === "delivered" ||
+      hasDeliveredEvent ||
+      isCancelledOrReturnedStatus(s.current_status)
+    ) {
       continue;
     }
 

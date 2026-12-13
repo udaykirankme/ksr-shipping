@@ -1307,8 +1307,8 @@ export function buildReportsOverviewDashboard(
           ? `${inactiveCustomersCount} saved ${inactiveCustomersCount === 1 ? 'customer has' : 'customers have'} not shipped in ${CUSTOMER_TAG_THRESHOLDS.INACTIVE_MONTHS}+ months.`
           : `All tracked customers shipped within the last ${CUSTOMER_TAG_THRESHOLDS.INACTIVE_MONTHS} months.`,
       count: inactiveCustomersCount,
-      linkHref: '/admin/dashboard/reports/customers',
-      linkLabel: 'View Customers',
+      linkHref: '/admin/dashboard/alerts?card=inactive_customer',
+      linkLabel: 'View in Alerts',
     },
     {
       id: 'zero-neg-profit',
@@ -1319,8 +1319,8 @@ export function buildReportsOverviewDashboard(
           ? `${zeroOrNegCount} ${zeroOrNegCount === 1 ? 'shipment' : 'shipments'} in selected range with ≤ ₹0 profit (${negativeProfitShipments} negative, ${zeroProfitShipments} zero).`
           : 'Every shipment in the selected range recorded positive profit.',
       count: zeroOrNegCount,
-      linkHref: '/admin/dashboard/shipments',
-      linkLabel: 'Inspect Shipments',
+      linkHref: '/admin/dashboard/alerts?card=zero_negative_profit',
+      linkLabel: 'View in Alerts',
     },
     {
       id: 'pending-profit-decisions',
@@ -1331,8 +1331,8 @@ export function buildReportsOverviewDashboard(
           ? `${pendingTotal} cancelled/returned ${pendingTotal === 1 ? 'shipment is' : 'shipments are'} awaiting profit confirmation.`
           : 'No cancelled or returned shipments awaiting profit confirmation.',
       count: pendingTotal,
-      linkHref: '/admin/dashboard/shipments',
-      linkLabel: 'Review Queue',
+      linkHref: '/admin/dashboard/alerts?card=pending_profit',
+      linkLabel: 'View in Alerts',
     },
     {
       id: 'yoy-profit-change',
@@ -1345,8 +1345,8 @@ export function buildReportsOverviewDashboard(
       message: !vsLastYear.hasPriorYear
         ? `No data for last year (${lastYearWindowLabel}) yet — YoY profit delta will activate once prior-year baseline data exists.`
         : `Profit is ${(vsLastYear.profitGrowthPct ?? 0) >= 0 ? 'up' : 'down'} ${Math.abs(vsLastYear.profitGrowthPct ?? 0)}% vs ${lastYearWindowLabel}.`,
-      linkHref: `/admin/dashboard/reports/financials/${thisMonthKey}`,
-      linkLabel: 'Open Month Detail',
+      linkHref: '/admin/dashboard/alerts?card=profit_period',
+      linkLabel: 'View in Alerts',
     },
   ];
 

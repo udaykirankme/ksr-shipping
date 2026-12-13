@@ -246,6 +246,7 @@ export function Sidebar({ mobileOpen = false, onMobileClose, desktopCollapsed = 
       if (typeof customEvent.detail?.unreadAlerts === 'number' && isMounted.current) {
         const nextUnread = customEvent.detail.unreadAlerts;
         setCounts(prev => ({ ...prev, unreadAlerts: nextUnread }));
+        return;
       }
       fetchCounts();
     };

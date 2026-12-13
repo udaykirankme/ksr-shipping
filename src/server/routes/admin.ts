@@ -591,10 +591,32 @@ router.get('/tracking/alerts', async (_req, res) => {
     });
 
     const nowMs = Date.now();
-    const alerts = candidateShipments
+    const evaluatedAlerts = candidateShipments
       .map((s) => evaluateTrackingAlert(s, thresholds, nowMs))
       .filter((item): item is NonNullable<typeof item> => item !== null)
       .sort((a, b) => b.ageMs - a.ageMs);
+
+    const candidateAutoKeys = evaluatedAlerts.map((item) => {
+      const shipmentRow = candidateShipments.find((s) => s.id === item.shipment.id);
+      const token = item.latestCheckpointAt
+        ? String(new Date(item.latestCheckpointAt).getTime())
+        : `init_${shipmentRow ? new Date(shipmentRow.created_at).getTime() : 0}`;
+      return `auto__${item.shipment.id}__${token}`;
+    });
+
+    const respondedRows =
+      candidateAutoKeys.length > 0
+        ? await prisma.adminAlertResponse.findMany({
+            where: { alert_key: { in: candidateAutoKeys } },
+            select: { alert_key: true },
+          })
+        : [];
+    const respondedSet = new Set(respondedRows.map((r) => r.alert_key));
+
+    const alerts = evaluatedAlerts.map((item, idx) => ({
+      ...item,
+      isResponded: respondedSet.has(candidateAutoKeys[idx]),
+    }));
 
     return res.json({
       success: true,
@@ -2509,14 +2531,20 @@ router.get('/alerts', async (_req, res) => {
   }
 });
 
-router.post('/alerts/:alertKey/respond', async (req, res) => {
+const ALLOWED_ALERT_ACTIONS = new Set(['acknowledged', 'resolved', 'dismissed', 'synced']);
+
+async function handleRespondToAlert(req: any, res: any) {
   try {
-    const rawParam = req.params.alertKey || '';
+    const rawParam = typeof req.params?.alertKey === 'string' ? req.params.alertKey : '';
+    const bodyKey = typeof req.body?.alertKey === 'string' ? req.body.alertKey : '';
     let alertKey = rawParam;
     try {
       alertKey = decodeURIComponent(rawParam).trim();
     } catch {
       alertKey = rawParam.trim();
+    }
+    if (!alertKey && bodyKey) {
+      alertKey = bodyKey.trim();
     }
 
     if (!alertKey || alertKey.length > 255) {
@@ -2528,17 +2556,18 @@ router.post('/alerts/:alertKey/respond', async (req, res) => {
         ? req.body.alertType.trim().slice(0, 60)
         : 'automation_no_update';
 
-    const action =
+    const rawAction =
       typeof req.body?.action === 'string' && req.body.action.trim()
-        ? req.body.action.trim().slice(0, 40)
+        ? req.body.action.trim().toLowerCase().slice(0, 40)
         : 'acknowledged';
+    const action = ALLOWED_ALERT_ACTIONS.has(rawAction) ? rawAction : 'acknowledged';
 
     const note =
       typeof req.body?.note === 'string' && req.body.note.trim()
         ? req.body.note.trim()
         : null;
 
-    const user = (req as any).user;
+    const user = req.user;
     const candidateId =
       typeof user?.id === 'string'
         ? user.id
@@ -2584,7 +2613,10 @@ router.post('/alerts/:alertKey/respond', async (req, res) => {
       message: err?.message ? `Failed to save alert response: ${err.message}` : 'Failed to save alert response',
     });
   }
-});
+}
+
+router.post('/alerts/respond', handleRespondToAlert);
+router.post('/alerts/:alertKey/respond', handleRespondToAlert);
 
 router.get('/notifications', async (req, res) => {
   try {

@@ -9,7 +9,7 @@ async function getShipment(id: string) {
   try {
     const shipment = await prisma.shipment.findUnique({
       where: { id },
-      include: { history: { orderBy: { occurred_at: 'desc' } } },
+      include: { history: { orderBy: [{ occurred_at: 'desc' }, { created_at: 'desc' }] } },
     });
     if (shipment && shipment.customer_update && shipment.history?.length > 0) {
       const isDelhivery = isDelhiveryService(shipment.service, shipment.service_through, shipment.courier);

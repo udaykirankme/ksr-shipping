@@ -1,4 +1,5 @@
 import { apiFetch, API_HOST } from "./api-client";
+import { notificationService } from "./notification-service";
 import type {
   AdminAlertCategory,
   AdminAlertResponseAction,
@@ -36,7 +37,10 @@ export const alertsService = {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       credentials: "include",
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        ...payload,
+        alertKey,
+      }),
     })) as {
       unreadAlerts: number;
       response: {
@@ -48,8 +52,18 @@ export const alertsService = {
       };
     };
 
+    notificationService.invalidateCache();
+
     if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("ksr-alerts-updated", { detail: result }));
+      window.dispatchEvent(
+        new CustomEvent("ksr-alerts-updated", {
+          detail: {
+            ...result,
+            alertKey,
+            action: payload.action || "acknowledged",
+          },
+        })
+      );
     }
 
     return result;

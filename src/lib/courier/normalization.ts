@@ -715,19 +715,61 @@ export function getMilestoneStageIndex(
  * 4. RTO / Return journey NEVER advances to Stage 4 (Consignee Delivered).
  * 5. Unknown events do NOT advance or regress milestones.
  */
+type HistorySortableItem = {
+  occurred_at?: Date | string | null;
+  created_at?: Date | string | null;
+};
+
+function toTimestampMs(raw: Date | string | null | undefined): number {
+  if (!raw) return 0;
+  const ms = raw instanceof Date ? raw.getTime() : new Date(raw).getTime();
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+/**
+ * Sorts tracking history newest-first while preserving original reverse-chronological
+ * array order (and created_at when available) when two events share the exact same occurred_at.
+ */
+export function sortHistoryNewestFirst<T extends HistorySortableItem>(history: readonly T[]): T[] {
+  return history
+    .map((item, idx) => ({ item, idx }))
+    .sort((a, b) => {
+      const timeDiff = toTimestampMs(b.item.occurred_at) - toTimestampMs(a.item.occurred_at);
+      if (timeDiff !== 0) return timeDiff;
+      const ca = toTimestampMs(a.item.created_at);
+      const cb = toTimestampMs(b.item.created_at);
+      if (ca > 0 && cb > 0 && cb !== ca) {
+        return cb - ca;
+      }
+      return a.idx - b.idx;
+    })
+    .map((entry) => entry.item);
+}
+
+/**
+ * Sorts tracking history oldest-first (exact inverse of sortHistoryNewestFirst).
+ */
+export function sortHistoryOldestFirst<T extends HistorySortableItem>(history: readonly T[]): T[] {
+  return sortHistoryNewestFirst(history).reverse();
+}
+
 export function resolveMilestoneFromHistory(
   currentStatus: string | null | undefined,
-  history?: Array<{ status: string; note?: string | null; location?: string | null; occurred_at?: Date | string; is_manual?: boolean; updated_by?: string | null }> | null,
+  history?: Array<{ status: string; note?: string | null; location?: string | null; occurred_at?: Date | string; created_at?: Date | string; is_manual?: boolean; updated_by?: string | null }> | null,
   customerUpdate?: string | null | undefined,
   isDelhivery: boolean = false,
   isInternational: boolean = false
 ): number {
   if (!isDelhivery) {
-    let maxStage = 0;
+    let activeStage = 0;
+    let reachedDelivered = false;
     let hasMisclassifiedOfd = false;
+    let latestRoutineStage = 0;
+    let sawStage3BeforeLatestRoutine = false;
 
     if (history && history.length > 0) {
-      for (const evt of history) {
+      const chronological = sortHistoryOldestFirst(history);
+      for (const evt of chronological) {
         const isManual = Boolean(evt.is_manual || evt.updated_by);
         const noteForCheck = isManual ? undefined : evt.note;
         if (!isInternational && isExceptionStatus(evt.status, noteForCheck)) continue;
@@ -737,23 +779,54 @@ export function resolveMilestoneFromHistory(
             hasMisclassifiedOfd = true;
           }
         }
+
+        const isEvtReturn = isReturnStatus(evt.status, noteForCheck);
+        if (!isEvtReturn && !isInternational && isExceptionStatus(evt.status, noteForCheck)) {
+          continue;
+        }
+        if (!isEvtReturn && isExceptionStatus(evt.status, noteForCheck)) {
+          // On international shipments, operational exceptions (e.g. Delivery Exception) do not
+          // retroactively downgrade stage 2/3 unless a later routine scan sets the new stage.
+          continue;
+        }
+
         const stage = getNonDelhiveryMilestoneStage(evt.status, noteForCheck);
-        if (stage > maxStage) {
-          maxStage = stage;
+        if (stage === 4 && !isEvtReturn) {
+          reachedDelivered = true;
+          activeStage = 4;
+          latestRoutineStage = 4;
+        } else if (reachedDelivered) {
+          activeStage = 4;
+        } else if (stage === 3) {
+          activeStage = 3;
+          latestRoutineStage = 3;
+        } else if (stage === 2) {
+          if (activeStage >= 3) {
+            sawStage3BeforeLatestRoutine = true;
+          }
+          // Returning from Out For Delivery (stage 3) back to In Transit / facility (stage 2)
+          // updates the active milestone cleanly instead of freezing at stage 3.
+          activeStage = 2;
+          latestRoutineStage = 2;
+        } else if (stage === 1 && activeStage < 1) {
+          activeStage = 1;
+          latestRoutineStage = Math.max(latestRoutineStage, 1);
         }
       }
     }
 
+    const returnedFromOfdToTransit =
+      sawStage3BeforeLatestRoutine && !reachedDelivered && latestRoutineStage === 2 && activeStage === 2;
+
     if (currentStatus && (isInternational || !isExceptionStatus(currentStatus))) {
       const currentLower = currentStatus.trim().toLowerCase();
-      const skipStaleMisclassifiedOfd =
-        hasMisclassifiedOfd &&
-        maxStage < 3 &&
-        (currentLower === 'out for delivery' || currentLower === 'ofd');
-      if (!skipStaleMisclassifiedOfd) {
+      const skipStaleOfd =
+        (currentLower === 'out for delivery' || currentLower === 'ofd') &&
+        ((hasMisclassifiedOfd && activeStage < 3) || returnedFromOfdToTransit);
+      if (!skipStaleOfd) {
         const currentStage = getNonDelhiveryMilestoneStage(currentStatus);
-        if (currentStage > maxStage) {
-          maxStage = currentStage;
+        if (currentStage > activeStage) {
+          activeStage = currentStage;
         }
       }
     }
@@ -762,22 +835,18 @@ export function resolveMilestoneFromHistory(
       isReturnStatus(currentStatus) ||
       (history && history.some(e => isReturnStatus(e.status, (e.is_manual || e.updated_by) ? undefined : e.note)))
     ) {
-      return Math.min(maxStage, 3);
+      return Math.min(activeStage, 3);
     }
 
-    return maxStage;
+    return activeStage;
   }
 
   if (!history || history.length === 0) {
     return getMilestoneStageIndex(currentStatus, customerUpdate, undefined, true);
   }
 
-  // Sort chronological ascending (oldest first) to evaluate operational sequence
-  const chronological = [...history].sort((a, b) => {
-    const da = a.occurred_at ? new Date(a.occurred_at).getTime() : 0;
-    const db = b.occurred_at ? new Date(b.occurred_at).getTime() : 0;
-    return da - db;
-  });
+  // Sort chronological ascending (oldest first) preserving reverse-chronological sequence on ties
+  const chronological = sortHistoryOldestFirst(history);
 
   let maxStage = 0;
   let hasConfirmedPickup = false;
@@ -977,19 +1046,15 @@ export function resolveMilestoneFromHistory(
  */
 export function resolveCustomerCurrentStatus(
   rawStatus: string | null | undefined,
-  history?: Array<{ status: string; note?: string | null; location?: string | null; occurred_at?: Date | string; is_manual?: boolean; updated_by?: string | null }> | null,
+  history?: Array<{ status: string; note?: string | null; location?: string | null; occurred_at?: Date | string; created_at?: Date | string; is_manual?: boolean; updated_by?: string | null }> | null,
   customerUpdate?: string | null | undefined,
   isDelhivery: boolean = false,
   isInternational: boolean = false
 ): string {
   // Check if latest history event represents Return
-  if (history && history.length > 0) {
-    const sorted = [...history].sort((a, b) => {
-      const da = a.occurred_at ? new Date(a.occurred_at).getTime() : 0;
-      const db = b.occurred_at ? new Date(b.occurred_at).getTime() : 0;
-      return db - da; // newest first
-    });
-    const latestEvent = sorted[0];
+  const sortedHistoryDesc = history && history.length > 0 ? sortHistoryNewestFirst(history) : [];
+  if (sortedHistoryDesc.length > 0) {
+    const latestEvent = sortedHistoryDesc[0];
     const latestNote = (latestEvent?.is_manual || latestEvent?.updated_by) ? undefined : latestEvent?.note;
     if (latestEvent && isReturnStatus(latestEvent.status, latestNote)) {
       return resolveReturnDescription(latestEvent.status, latestNote);
@@ -1003,20 +1068,67 @@ export function resolveCustomerCurrentStatus(
   const cleanRaw = (rawStatus || '').trim();
   const isRawException = isExceptionStatus(cleanRaw);
   const isRawOfd = cleanRaw.toLowerCase() === 'out for delivery' || cleanRaw.toLowerCase() === 'ofd';
-  const isStaleMisclassifiedOfd =
+  const derivedStageFromHistory =
+    history && history.length > 0
+      ? resolveMilestoneFromHistory(cleanRaw, history, customerUpdate, isDelhivery, isInternational)
+      : null;
+  const isStaleOfdOrRegressed =
     !isDelhivery &&
     isRawOfd &&
-    Boolean(history && history.length > 0) &&
-    resolveMilestoneFromHistory(cleanRaw, history, customerUpdate, false, isInternational) < 3;
+    derivedStageFromHistory !== null &&
+    derivedStageFromHistory < 3;
 
   // For International shipments, preserve carrier/admin exception & cancellation statuses directly
-  if (isInternational && cleanRaw && !isStaleMisclassifiedOfd) {
+  // unless history has already advanced to Delivered or a chronologically newer non-exception milestone
+  if (isInternational && cleanRaw && !isStaleOfdOrRegressed) {
+    if (isRawException && !isCancelledOrReturnedStatus(cleanRaw) && sortedHistoryDesc.length > 0) {
+      const stageFromHistory = resolveMilestoneFromHistory(
+        null,
+        history,
+        null,
+        isDelhivery,
+        isInternational
+      );
+      if (stageFromHistory === 4) {
+        return 'Delivered';
+      }
+
+      const latestExceptionIdx = sortedHistoryDesc.findIndex((e) => {
+        const noteCheck = e.is_manual || e.updated_by ? undefined : e.note;
+        return isExceptionStatus(e.status, noteCheck);
+      });
+      const newerMilestone = sortedHistoryDesc.find((e, idx) => {
+        if (latestExceptionIdx !== -1 && idx >= latestExceptionIdx) return false;
+        const noteCheck = e.is_manual || e.updated_by ? undefined : e.note;
+        return !isExceptionStatus(e.status, noteCheck) && isRoutineOperationalStatus(e.status, noteCheck);
+      });
+      if (newerMilestone) {
+        switch (stageFromHistory) {
+          case 4:
+            return 'Delivered';
+          case 3:
+            return 'Out For Delivery';
+          case 2:
+            return 'In Transit';
+          case 1:
+            return 'Shipped';
+          default:
+            return toTitleCase(newerMilestone.status.replace(/_/g, ' '));
+        }
+      }
+    }
+    if (derivedStageFromHistory === 4) {
+      return 'Delivered';
+    }
     return toTitleCase(cleanRaw.replace(/_/g, ' '));
   }
 
   // 1. If raw status is NOT an exception and is on the confirmed routine whitelist, normalize it
-  if (!isStaleMisclassifiedOfd && !isRawException && cleanRaw && isRoutineOperationalStatus(cleanRaw)) {
+  if (!isStaleOfdOrRegressed && !isRawException && cleanRaw && isRoutineOperationalStatus(cleanRaw)) {
     if (!isDelhivery) {
+      if (derivedStageFromHistory === 4) {
+        return 'Delivered';
+      }
       return toTitleCase(cleanRaw.replace(/_/g, ' '));
     }
     const normalized = normalizeOperationalStatus(cleanRaw);

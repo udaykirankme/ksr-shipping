@@ -69,6 +69,7 @@ export interface TrackingAlertItem {
   thresholdDays: number;
   latestCheckpointAt: string | null;
   snoozeKey: string;
+  isResponded?: boolean;
 }
 
 function parsePositiveIntDays(raw: unknown, fallback: number): number {
@@ -144,6 +145,12 @@ export function evaluateTrackingAlert(
   }
 
   const history = Array.isArray(shipment.history) ? shipment.history : [];
+  const hasDeliveredCheckpoint = history.some(
+    (h) => (h.status || '').trim().toLowerCase() === 'delivered'
+  );
+  if (hasDeliveredCheckpoint) {
+    return null;
+  }
   const carrierCheckpoints = history
     .filter(isCarrierCheckpoint)
     .map((h) => ({
@@ -248,20 +255,61 @@ function readActiveSnoozeMap(nowMs: number = Date.now()): Record<string, number>
   }
 }
 
+function extractShipmentIdFromSnoozeEntry(key: string): string | null {
+  const sep = key.indexOf('::');
+  if (sep > 0) return key.slice(0, sep);
+  if (key.startsWith('shipment:')) return key.slice('shipment:'.length);
+  return null;
+}
+
 export function getSnoozedAlertKeys(nowMs: number = Date.now()): Set<string> {
   return new Set(Object.keys(readActiveSnoozeMap(nowMs)));
+}
+
+export function getSnoozedShipmentIds(nowMs: number = Date.now()): Set<string> {
+  const ids = new Set<string>();
+  for (const key of Object.keys(readActiveSnoozeMap(nowMs))) {
+    const id = extractShipmentIdFromSnoozeEntry(key);
+    if (id) ids.add(id);
+  }
+  return ids;
+}
+
+export function isTrackingAlertSnoozed(
+  alert: Pick<TrackingAlertItem, 'snoozeKey' | 'shipment'> | null | undefined,
+  snoozedKeys: Set<string>
+): boolean {
+  if (!alert) return false;
+  if (snoozedKeys.has(alert.snoozeKey)) return true;
+  const shipmentMarker = `shipment:${alert.shipment.id}`;
+  if (snoozedKeys.has(shipmentMarker)) return true;
+  for (const k of snoozedKeys) {
+    if (k.startsWith(`${alert.shipment.id}::`)) return true;
+  }
+  return false;
 }
 
 export function snoozeTrackingAlertKey(
   snoozeKey: string,
   durationMs: number = SNOOZE_DURATION_MS,
+  shipmentId?: string | null,
 ): void {
   if (typeof window === 'undefined' || !snoozeKey) return;
   try {
     const nowMs = Date.now();
     const active = readActiveSnoozeMap(nowMs);
-    active[snoozeKey] = nowMs + durationMs;
+    const expiresAt = nowMs + durationMs;
+    active[snoozeKey] = expiresAt;
+    const derivedShipmentId = shipmentId || extractShipmentIdFromSnoozeEntry(snoozeKey);
+    if (derivedShipmentId) {
+      active[`shipment:${derivedShipmentId}`] = expiresAt;
+    }
     window.localStorage.setItem(SNOOZED_ALERTS_STORAGE_KEY, JSON.stringify(active));
+    window.dispatchEvent(
+      new CustomEvent('ksr-tracking-alerts-snoozed', {
+        detail: { snoozeKey, shipmentId: derivedShipmentId },
+      })
+    );
   } catch {
     // Ignore storage errors
   }
@@ -271,6 +319,7 @@ export function clearSnoozedTrackingAlerts(): void {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.removeItem(SNOOZED_ALERTS_STORAGE_KEY);
+    window.dispatchEvent(new CustomEvent('ksr-tracking-alerts-snoozed', { detail: { reset: true } }));
   } catch {
     // Ignore storage errors
   }

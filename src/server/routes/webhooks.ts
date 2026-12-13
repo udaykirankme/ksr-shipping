@@ -236,6 +236,14 @@ export const processWebhookEventCore = async (
         if (isNewerOrEqual && (newRank < 100 || normalizedStatus === freshShipment.current_status)) {
           shouldUpdateStatus = true; 
         }
+      } else if (
+        isNewerOrEqual &&
+        currentRank < 100 &&
+        newRank >= 60 &&
+        normalizedStatus !== freshShipment.current_status
+      ) {
+        // Allow active non-delivered shipments to transition from Out For Delivery back to In Transit
+        shouldUpdateStatus = true;
       }
 
       if (shouldUpdateStatus) {

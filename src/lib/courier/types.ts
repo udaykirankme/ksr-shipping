@@ -56,13 +56,45 @@ export function getStatusRank(status: string | null | undefined, note?: string |
     }
   }
 
+  // Delivery Exception / Undelivered / Delays are non-terminal operational holds (Rank 60)
+  // Must be evaluated BEFORE Delivered so substrings like "delivery exception" or "delayed delivery"
+  // never lock current_status at terminal Rank 100.
+  if (
+    s === 'delivery exception' ||
+    s === 'undelivered' ||
+    s.includes('exception') ||
+    s.includes('undeliver') ||
+    s.includes('attempt') ||
+    s.includes('failed') ||
+    n.includes('undeliver') ||
+    n.includes('not delivered') ||
+    n.includes('failed to deliver') ||
+    n.includes('delivery exception') ||
+    n.includes('delayed delivery')
+  ) {
+    return 60;
+  }
+
   // Delivered (Terminal - Rank 100)
   if (
     s === 'delivered' ||
     s === 'dl' ||
     s === 'successfully delivered' ||
-    (s.includes('deliver') && !s.includes('out for delivery') && !s.includes('ofd')) ||
-    (n.includes('delivered') && !n.includes('out for delivery') && !n.includes('ofd'))
+    (s.includes('deliver') &&
+      !s.includes('out for delivery') &&
+      !s.includes('ofd') &&
+      !s.includes('exception') &&
+      !s.includes('delay') &&
+      !s.includes('attempt') &&
+      !s.includes('fail')) ||
+    (n.includes('delivered') &&
+      !n.includes('out for delivery') &&
+      !n.includes('ofd') &&
+      !n.includes('exception') &&
+      !n.includes('undeliver') &&
+      !n.includes('not delivered') &&
+      !n.includes('attempt') &&
+      !n.includes('fail'))
   ) {
     return 100;
   }

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef, useCallback } from "react";
+import { Fragment, useState, useEffect, useRef, useCallback, useMemo } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Plus, Search, RefreshCw, Trash2, Download, Calendar, X, AlertTriangle } from "lucide-react";
@@ -10,6 +10,7 @@ import { Input } from "@/components/ui/input";
 import { PremiumSelect } from "@/components/ui/PremiumSelect";
 import { shipmentService } from "@/lib/shipment-service";
 import { formatCurrency, formatDate } from "@/lib/format";
+import { BUSINESS_TIMEZONE } from "@/lib/datetime";
 import { useConfirm } from "@/components/ui/confirm-modal";
 import { NavigationProgress } from "@/components/ui/navigation-progress";
 import { cn } from "@/lib/utils";
@@ -19,6 +20,7 @@ import {
   TrackingAlertItem,
   clearSnoozedTrackingAlerts,
   getSnoozedAlertKeys,
+  isTrackingAlertSnoozed,
   snoozeTrackingAlertKey,
 } from "@/lib/courier/tracking-alerts";
 
@@ -45,6 +47,39 @@ interface ShipmentData {
   profit?: number;
   profit_decision?: string | null;
   [key: string]: unknown;
+}
+
+interface IstMonthInfo {
+  key: string;
+  monthName: string;
+  year: string;
+}
+
+const istMonthPartsFormatter = new Intl.DateTimeFormat("en-US", {
+  timeZone: BUSINESS_TIMEZONE,
+  year: "numeric",
+  month: "2-digit",
+});
+
+const istMonthNameFormatter = new Intl.DateTimeFormat("en-US", {
+  timeZone: BUSINESS_TIMEZONE,
+  month: "long",
+});
+
+function getIstShipmentMonthInfo(rawDate?: string | null): IstMonthInfo | null {
+  if (!rawDate) return null;
+  const parsed = new Date(rawDate);
+  if (Number.isNaN(parsed.getTime())) return null;
+  const parts = istMonthPartsFormatter.formatToParts(parsed);
+  const year = parts.find((p) => p.type === "year")?.value;
+  const month = parts.find((p) => p.type === "month")?.value;
+  if (!year || !month) return null;
+  const monthName = istMonthNameFormatter.format(parsed).toUpperCase();
+  return {
+    key: `${year}-${month}`,
+    monthName,
+    year,
+  };
 }
 
 export function ShipmentListClient({
@@ -100,10 +135,10 @@ export function ShipmentListClient({
   const autoOpenedAlertModalRef = useRef(false);
 
   const visibleTrackingAlerts = trackingAlerts.filter(
-    (item) => !snoozedAlertKeys.has(item.snoozeKey)
+    (item) => !item.isResponded && !isTrackingAlertSnoozed(item, snoozedAlertKeys)
   );
   const hasSnoozedTrackingAlerts =
-    trackingAlerts.some((item) => snoozedAlertKeys.has(item.snoozeKey)) || snoozedAlertKeys.size > 0;
+    trackingAlerts.some((item) => isTrackingAlertSnoozed(item, snoozedAlertKeys)) || snoozedAlertKeys.size > 0;
 
   const loadTrackingAlerts = useCallback(async (autoOpenIfNew = false) => {
     try {
@@ -112,7 +147,9 @@ export function ShipmentListClient({
       setTrackingAlerts(alerts);
       const currentSnoozed = getSnoozedAlertKeys();
       setSnoozedAlertKeys(currentSnoozed);
-      const unSnoozed = alerts.filter((item) => !currentSnoozed.has(item.snoozeKey));
+      const unSnoozed = alerts.filter(
+        (item) => !item.isResponded && !isTrackingAlertSnoozed(item, currentSnoozed)
+      );
       if (autoOpenIfNew && !autoOpenedAlertModalRef.current && unSnoozed.length > 0) {
         autoOpenedAlertModalRef.current = true;
         setAlertModalOpen(true);
@@ -124,6 +161,19 @@ export function ShipmentListClient({
 
   useEffect(() => {
     loadTrackingAlerts(true);
+    const syncSnoozeState = () => {
+      setSnoozedAlertKeys(getSnoozedAlertKeys());
+    };
+    const handleAlertsUpdated = () => {
+      syncSnoozeState();
+      loadTrackingAlerts(false);
+    };
+    window.addEventListener("ksr-tracking-alerts-snoozed", syncSnoozeState);
+    window.addEventListener("ksr-alerts-updated", handleAlertsUpdated);
+    return () => {
+      window.removeEventListener("ksr-tracking-alerts-snoozed", syncSnoozeState);
+      window.removeEventListener("ksr-alerts-updated", handleAlertsUpdated);
+    };
   }, [loadTrackingAlerts]);
 
   useEffect(() => {
@@ -449,6 +499,28 @@ const handleStatusFilterChange = (val: string) => {
     }
   };
 
+  const monthRowsMeta = useMemo(() => {
+    const infoList = shipments.map((s) =>
+      getIstShipmentMonthInfo(s.booked_date || s.created_at)
+    );
+    return infoList.map((info, idx) => {
+      if (!info) return { showDivider: false, label: "", key: "" };
+      let prevInfo: IstMonthInfo | null = null;
+      for (let i = idx - 1; i >= 0; i--) {
+        if (infoList[i]) {
+          prevInfo = infoList[i];
+          break;
+        }
+      }
+      const showDivider = !prevInfo || prevInfo.key !== info.key;
+      return {
+        showDivider,
+        label: `${info.monthName} ${info.year}`,
+        key: info.key,
+      };
+    });
+  }, [shipments]);
+
   return (
     <div className="flex flex-col h-full min-h-0 space-y-4 sm:space-y-5">
       <NavigationProgress active={Boolean(navigatingId)} />
@@ -742,13 +814,30 @@ const handleStatusFilterChange = (val: string) => {
                   </td>
                 </tr>
               )}
-              {shipments.map((shipment) => {
+              {shipments.map((shipment, index) => {
                 const isNavigating = navigatingId === shipment.id;
                 const isAnyNavigating = Boolean(navigatingId);
+                const monthMeta = monthRowsMeta[index];
 
                 return (
+                <Fragment key={shipment.id}>
+                {monthMeta?.showDivider && (
+                  <tr
+                    aria-label={`${monthMeta.label} shipments`}
+                    className="bg-orange-50/45 pointer-events-none select-none"
+                  >
+                    <td colSpan={9} className="px-4 py-2 border-y border-orange-200/70">
+                      <div className="flex items-center gap-3 w-full">
+                        <div className="h-[1.5px] flex-1 bg-orange-400/60 rounded-full" />
+                        <span className="text-[11px] sm:text-xs font-extrabold tracking-[0.18em] uppercase text-orange-700 shrink-0">
+                          {monthMeta.label}
+                        </span>
+                        <div className="h-[1.5px] flex-1 bg-orange-400/60 rounded-full" />
+                      </div>
+                    </td>
+                  </tr>
+                )}
                 <tr 
-                  key={shipment.id} 
                   className={cn(
                     "group transition-colors border-b border-gray-100/80",
                     isNavigating
@@ -842,6 +931,7 @@ const handleStatusFilterChange = (val: string) => {
                     </div>
                   </td>
                 </tr>
+                </Fragment>
                 );
               })}
             </tbody>
@@ -883,10 +973,15 @@ const handleStatusFilterChange = (val: string) => {
           router.push(`/admin/dashboard/shipments/${alert.shipment.id}?action=manual-update`);
         }}
         onSnooze={(snoozeKey) => {
-          snoozeTrackingAlertKey(snoozeKey);
+          const matched = trackingAlerts.find((item) => item.snoozeKey === snoozeKey);
+          snoozeTrackingAlertKey(snoozeKey, undefined, matched?.shipment.id);
           const next = getSnoozedAlertKeys();
           setSnoozedAlertKeys(next);
-          if (trackingAlerts.every((item) => next.has(item.snoozeKey))) {
+          if (
+            trackingAlerts.every(
+              (item) => item.isResponded || isTrackingAlertSnoozed(item, next)
+            )
+          ) {
             setAlertModalOpen(false);
           }
         }}

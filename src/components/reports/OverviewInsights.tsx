@@ -709,11 +709,15 @@ export function QuickAlertsPanel({
           }[alert.severity];
 
           const Icon = styleMap.icon;
+          const targetHref = alert.linkHref.startsWith("/admin/dashboard/alerts")
+            ? alert.linkHref
+            : "/admin/dashboard/alerts";
 
           return (
-            <div
+            <Link
               key={alert.id}
-              className={`rounded-2xl border p-4 flex items-start justify-between gap-3 ${styleMap.wrap}`}
+              href={targetHref}
+              className={`rounded-2xl border p-4 flex items-start justify-between gap-3 transition-all hover:shadow-xs ${styleMap.wrap}`}
             >
               <div className="flex items-start gap-3 min-w-0">
                 <Icon className={`w-5 h-5 shrink-0 mt-0.5 ${styleMap.iconClass}`} />
@@ -724,13 +728,10 @@ export function QuickAlertsPanel({
                   </p>
                 </div>
               </div>
-              <Link
-                href={alert.linkHref}
-                className="shrink-0 text-xs font-semibold underline underline-offset-2 hover:opacity-80 whitespace-nowrap"
-              >
+              <span className="shrink-0 text-xs font-semibold underline underline-offset-2 whitespace-nowrap">
                 {alert.linkLabel} →
-              </Link>
-            </div>
+              </span>
+            </Link>
           );
         })}
       </div>

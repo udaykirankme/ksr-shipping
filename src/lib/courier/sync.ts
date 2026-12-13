@@ -119,7 +119,15 @@ export async function syncTrackingCore(shipmentId: string, options?: SyncOptions
     for (const event of currentHistory) {
       if (!event) continue;
 
-      if (!chronologicallyLatestEvent || event.occurred_at.getTime() >= chronologicallyLatestEvent.occurred_at.getTime()) {
+      const evtTime = event.occurred_at.getTime();
+      const latestTime = chronologicallyLatestEvent?.occurred_at.getTime() ?? -1;
+      const evtCreated = event.created_at ? event.created_at.getTime() : 0;
+      const latestCreated = chronologicallyLatestEvent?.created_at ? chronologicallyLatestEvent.created_at.getTime() : 0;
+      if (
+        !chronologicallyLatestEvent ||
+        evtTime > latestTime ||
+        (evtTime === latestTime && evtCreated >= latestCreated)
+      ) {
         chronologicallyLatestEvent = event;
       }
 
@@ -128,10 +136,15 @@ export async function syncTrackingCore(shipmentId: string, options?: SyncOptions
       } else {
         const currentRank = getStatusRank(highestAchievedEvent.status, highestAchievedEvent.note);
         const newRank = getStatusRank(event.status, event.note);
+        const highCreated = highestAchievedEvent.created_at ? highestAchievedEvent.created_at.getTime() : 0;
 
         if (newRank > currentRank) {
           highestAchievedEvent = event;
-        } else if (newRank === currentRank && event.occurred_at.getTime() > highestAchievedEvent.occurred_at.getTime()) {
+        } else if (
+          newRank === currentRank &&
+          (evtTime > highestAchievedEvent.occurred_at.getTime() ||
+            (evtTime === highestAchievedEvent.occurred_at.getTime() && evtCreated > highCreated))
+        ) {
           if (newRank < 100 || event.status === highestAchievedEvent.status) {
             highestAchievedEvent = event;
           }
@@ -172,13 +185,40 @@ export async function syncTrackingCore(shipmentId: string, options?: SyncOptions
       }
     }
 
-    // Update status if higher milestone achieved
+    // Update status if higher milestone achieved OR active transit/OFD progressed after OFD/exception
     const existingRank = getStatusRank(freshShipment.current_status, freshShipment.customer_update);
     const highestRank = highestAchievedEvent ? getStatusRank(highestAchievedEvent.status, highestAchievedEvent.note) : 0;
+    const latestRank = chronologicallyLatestEvent
+      ? getStatusRank(chronologicallyLatestEvent.status, chronologicallyLatestEvent.note)
+      : 0;
+    const isExistingDelivered = freshShipment.current_status.trim().toLowerCase() === 'delivered';
+    const hasDeliveredHistory =
+      highestRank >= 100 && !isCancelledOrReturnedStatus(highestAchievedEvent?.status);
 
-    if (highestAchievedEvent && (highestRank > existingRank || (highestRank === existingRank && highestAchievedEvent.status !== freshShipment.current_status))) {
-      updateData.current_status = highestAchievedEvent.status;
-      if (isCancelledOrReturnedStatus(highestAchievedEvent.status)) {
+    let nextTargetEvent = highestAchievedEvent;
+    let nextTargetRank = highestRank;
+    const allowActiveRegressionTransition =
+      !isExistingDelivered &&
+      !hasDeliveredHistory &&
+      Boolean(chronologicallyLatestEvent) &&
+      latestRank >= 60 &&
+      latestRank < 100 &&
+      chronologicallyLatestEvent.status !== freshShipment.current_status;
+    if (allowActiveRegressionTransition) {
+      nextTargetEvent = chronologicallyLatestEvent;
+      nextTargetRank = latestRank;
+    }
+
+    if (
+      nextTargetEvent &&
+      (nextTargetRank > existingRank ||
+        (nextTargetRank === existingRank &&
+          nextTargetEvent.status !== freshShipment.current_status &&
+          nextTargetRank < 100) ||
+        allowActiveRegressionTransition)
+    ) {
+      updateData.current_status = nextTargetEvent.status;
+      if (isCancelledOrReturnedStatus(nextTargetEvent.status)) {
         if (!isCancelledOrReturnedStatus(freshShipment.current_status) || !freshShipment.profit_decision) {
           updateData.profit_decision = 'pending';
         }

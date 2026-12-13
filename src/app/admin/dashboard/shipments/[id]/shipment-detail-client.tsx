@@ -8,6 +8,7 @@ import {
   clearSnoozedTrackingAlerts,
   evaluateTrackingAlert,
   getSnoozedAlertKeys,
+  isTrackingAlertSnoozed,
   parseTrackingAlertThresholds,
   snoozeTrackingAlertKey,
 } from '@/lib/courier/tracking-alerts';
@@ -316,7 +317,10 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
   }, [shipmentId]);
 
   useEffect(() => {
-    setSnoozedKeys(getSnoozedAlertKeys());
+    const syncSnoozed = () => setSnoozedKeys(getSnoozedAlertKeys());
+    syncSnoozed();
+    window.addEventListener('ksr-tracking-alerts-snoozed', syncSnoozed);
+    window.addEventListener('ksr-alerts-updated', syncSnoozed);
     Promise.all([
       ServicesApi.getServices().catch(() => []),
       ServiceThroughApi.getItems().catch(() => []),
@@ -330,6 +334,10 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
     }).finally(() => {
       setAlertsReady(true);
     });
+    return () => {
+      window.removeEventListener('ksr-tracking-alerts-snoozed', syncSnoozed);
+      window.removeEventListener('ksr-alerts-updated', syncSnoozed);
+    };
   }, []);
 
   useEffect(() => {
@@ -358,7 +366,7 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
 
   useEffect(() => {
     if (!alertsReady || hasAutoOpenedAlertRef.current) return;
-    if (shipmentAlert && !snoozedKeys.has(shipmentAlert.snoozeKey)) {
+    if (shipmentAlert && !isTrackingAlertSnoozed(shipmentAlert, snoozedKeys)) {
       hasAutoOpenedAlertRef.current = true;
       setAlertModalOpen(true);
     }
@@ -1225,14 +1233,18 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
     }
   };
 
-  const handleSyncTracking = async () => {
+  const executeSyncTracking = async (rethrowOnError = false) => {
     if (syncingRef.current || syncing) return;
     if (!canSyncCourierTracking) {
-      setError('Sync tracking is only supported for Delhivery and TrackingMore-enabled shipments.');
+      const msg = 'Sync tracking is only supported for Delhivery and TrackingMore-enabled shipments.';
+      setError(msg);
+      if (rethrowOnError) throw new Error(msg);
       return;
     }
     if (!shipment.official_tracking_id) {
-      setError('Cannot sync tracking: No official tracking ID (AWB/LR) assigned to this shipment.');
+      const msg = 'Cannot sync tracking: No official tracking ID (AWB/LR) assigned to this shipment.';
+      setError(msg);
+      if (rethrowOnError) throw new Error(msg);
       return;
     }
 
@@ -1247,9 +1259,11 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
       syncResult = res?.data || res;
     } catch (err: any) {
       console.error('[Sync Error]', err);
-      setError(err.message || 'Courier synchronization failed');
+      const msg = err.message || 'Courier synchronization failed';
+      setError(msg);
       syncingRef.current = false;
       setSyncing(false);
+      if (rethrowOnError) throw err instanceof Error ? err : new Error(msg);
       return;
     }
 
@@ -1272,6 +1286,8 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
       setSyncing(false);
     }
   };
+
+  const handleSyncTracking = () => executeSyncTracking(false);
 
   const handleCopy = (textToCopy: string, label: string) => {
     if (!textToCopy) return;
@@ -1314,34 +1330,34 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
   return (
     <div className="space-y-6 motion-safe:animate-in motion-safe:fade-in motion-safe:duration-200">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
-        <div className="flex items-start sm:items-center gap-3 sm:gap-4 w-full sm:w-auto">
-          <Link href="/admin/dashboard/shipments" prefetch={false} onClick={() => router.refresh()} className="shrink-0 mt-1 sm:mt-0 p-2 hover:bg-gray-100 rounded-full transition-colors">
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 sm:gap-4">
+        <div className="flex items-start sm:items-center gap-3 min-w-0">
+          <Link href="/admin/dashboard/shipments" prefetch={false} onClick={() => router.refresh()} className="shrink-0 mt-0.5 sm:mt-0 p-2 hover:bg-gray-100 rounded-full transition-colors">
             <ArrowLeft className="w-5 h-5 text-gray-600" />
           </Link>
           <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2 sm:gap-3">
-              <h1 className="text-xl sm:text-2xl font-bold text-gray-900 tracking-tight">Shipment</h1>
-              <span className="text-lg sm:text-2xl font-mono text-orange-500 font-bold tracking-wider cursor-pointer hover:text-orange-600 transition-colors flex items-center gap-2 break-all" onClick={() => handleCopy(shipment.tracking_id, 'KSR Tracking Number')} title="Click to copy KSR Tracking Number">
+            <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">
+              <h1 className="text-xl sm:text-2xl font-bold text-gray-900 tracking-tight whitespace-nowrap">Shipment</h1>
+              <span className="text-lg sm:text-xl xl:text-2xl font-mono text-orange-500 font-bold tracking-wider cursor-pointer hover:text-orange-600 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap" onClick={() => handleCopy(shipment.tracking_id, 'KSR Tracking Number')} title="Click to copy KSR Tracking Number">
                 {shipment.tracking_id}
-                <Copy className="w-4 h-4 text-gray-400 hover:text-orange-500" />
+                <Copy className="w-4 h-4 text-gray-400 hover:text-orange-500 shrink-0" />
               </span>
               <a 
                 href={`/track?id=${shipment.tracking_id}`} 
                 target="_blank" 
                 rel="noopener noreferrer"
                 onClick={() => handleCopy(shipment.tracking_id, 'KSR Tracking Number')}
-                className="ml-2 inline-flex items-center gap-1.5 px-3 py-1 text-sm font-semibold text-orange-600 bg-orange-50 border border-orange-200 rounded-lg hover:bg-orange-100 hover:text-orange-700 transition-colors"
+                className="hidden sm:inline-flex items-center gap-1.5 h-8 px-3 text-xs sm:text-sm font-semibold text-orange-600 bg-orange-50 border border-orange-200 rounded-lg hover:bg-orange-100 hover:text-orange-700 transition-colors whitespace-nowrap shrink-0"
                 title="Open KSR tracking page and copy tracking number"
               >
                 Track on KSR
               </a>
               {!shipment.is_active && (
-                <Badge variant="outline" className="bg-gray-100 text-gray-600 border-gray-300">Archived</Badge>
+                <Badge variant="outline" className="bg-gray-100 text-gray-600 border-gray-300 shrink-0">Archived</Badge>
               )}
             </div>
             {(shipment.official_tracking_id || isEditing) && (
-              <div className="flex flex-wrap items-center gap-2 sm:gap-3 mt-1 sm:mt-2">
+              <div className="flex flex-wrap items-center gap-2 sm:gap-3 mt-1 sm:mt-1.5">
                 <p 
                   className="text-sm text-gray-500 flex items-center gap-2 cursor-pointer hover:text-gray-700 transition-colors break-all" 
                   onClick={() => handleCopy(formData.official_tracking_id || shipment.official_tracking_id, 'Official Tracking Number')} 
@@ -1367,7 +1383,7 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
                       target="_blank" 
                       rel="noopener noreferrer"
                       onClick={() => handleCopy(currentTracking, 'Official Tracking Number')}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-blue-600 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 hover:text-blue-700 transition-colors"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-blue-600 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 hover:text-blue-700 transition-colors whitespace-nowrap shrink-0"
                       title={`Track on ${info.name} and copy tracking number`}
                     >
                       <span>Track on {info.name}</span>
@@ -1378,7 +1394,17 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
             )}
           </div>
         </div>
-        <div className="flex flex-wrap items-center gap-2 sm:gap-3 w-full sm:w-auto mt-2 sm:mt-0">
+        <div className="flex flex-wrap xl:flex-nowrap items-center justify-start lg:justify-end gap-2 w-full lg:w-auto shrink-0">
+          <a
+            href={`/track?id=${shipment.tracking_id}`}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={() => handleCopy(shipment.tracking_id, 'KSR Tracking Number')}
+            className="sm:hidden inline-flex items-center gap-1.5 h-8 rounded-xl bg-orange-50 px-2.5 text-xs font-semibold text-orange-600 border border-orange-200 hover:bg-orange-100 hover:text-orange-700 transition-colors whitespace-nowrap shrink-0"
+            title="Open KSR tracking page and copy tracking number"
+          >
+            Track on KSR
+          </a>
           {shipment.profit_decision === 'pending' && isCancelledOrReturnedStatus(shipment.current_status) && (
             <button
               type="button"
@@ -1389,10 +1415,10 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
                   statusLabel: shipment.current_status,
                 });
               }}
-              className="flex items-center gap-1.5 rounded-xl bg-amber-100 px-3.5 py-2 text-sm font-semibold text-amber-900 border border-amber-300 hover:bg-amber-200 transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 h-8 sm:h-9 rounded-xl bg-amber-100 px-2.5 sm:px-3 text-xs sm:text-sm font-semibold text-amber-900 border border-amber-300 hover:bg-amber-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               title="Confirm profit for Cancelled or Returned shipment"
             >
-              <AlertTriangle className="w-4 h-4 text-amber-700" />
+              <AlertTriangle className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-amber-700 shrink-0" />
               <span>Profit needs confirmation</span>
             </button>
           )}
@@ -1400,10 +1426,10 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
             <button
               type="button"
               onClick={() => setAlertModalOpen(true)}
-              className="flex items-center gap-1.5 rounded-xl bg-amber-50 px-3.5 py-2 text-sm font-semibold text-amber-800 border border-amber-200 hover:bg-amber-100 transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 h-8 sm:h-9 rounded-xl bg-amber-50 px-2.5 sm:px-3 text-xs sm:text-sm font-semibold text-amber-800 border border-amber-200 hover:bg-amber-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               title="View tracking attention warning"
             >
-              <AlertTriangle className="w-4 h-4 text-amber-600" />
+              <AlertTriangle className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-amber-600 shrink-0" />
               <span>{shipmentAlert.badgeLabel}</span>
             </button>
           )}
@@ -1412,29 +1438,29 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
               type="button"
               onClick={handleSyncTracking}
               disabled={syncing || !shipment.official_tracking_id}
-              className="flex items-center gap-2 rounded-xl bg-white px-3.5 py-2 text-sm font-semibold text-gray-700 shadow-sm border border-gray-200 hover:bg-gray-50 transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+              className="inline-flex items-center gap-1.5 h-8 sm:h-9 rounded-xl bg-white px-2.5 sm:px-3 text-xs sm:text-sm font-semibold text-gray-700 shadow-sm border border-gray-200 hover:bg-gray-50 transition-colors disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
               title={shipment.official_tracking_id ? "Sync tracking events from courier partner" : "No official tracking ID assigned to sync"}
             >
-              <RefreshCw className={`w-4 h-4 text-orange-500 ${syncing ? 'animate-spin' : ''}`} />
+              <RefreshCw className={`w-3.5 h-3.5 sm:w-4 sm:h-4 text-orange-500 shrink-0 ${syncing ? 'animate-spin' : ''}`} />
               <span>{syncing ? 'Syncing...' : 'Sync Now'}</span>
             </button>
           )}
-          <button onClick={refreshData} className="p-2 hover:bg-gray-100 rounded-xl transition-colors border border-gray-200" title="Refresh">
-            <RefreshCw className="w-5 h-5 text-gray-600" />
+          <button onClick={() => refreshData()} className="inline-flex items-center justify-center h-8 w-8 sm:h-9 sm:w-9 hover:bg-gray-100 rounded-xl transition-colors border border-gray-200 shrink-0 cursor-pointer" title="Refresh">
+            <RefreshCw className="w-4 h-4 text-gray-600" />
           </button>
           {isDelivered && (
-             <button onClick={handleArchiveToggle} className="flex items-center gap-2 rounded-xl bg-white px-4 py-2.5 text-sm font-semibold text-gray-700 shadow-sm border border-gray-200 hover:bg-gray-50 transition-colors">
-               <ArchiveRestore className="w-4 h-4" />
+             <button onClick={handleArchiveToggle} className="inline-flex items-center gap-1.5 h-8 sm:h-9 rounded-xl bg-white px-2.5 sm:px-3 text-xs sm:text-sm font-semibold text-gray-700 shadow-sm border border-gray-200 hover:bg-gray-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer">
+               <ArchiveRestore className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
                {shipment.is_active ? 'Archive' : 'Unarchive'}
              </button>
           )}
-          <button onClick={handleDelete} className="flex items-center gap-2 rounded-xl bg-red-50 text-red-600 px-4 py-2.5 text-sm font-semibold shadow-sm border border-red-100 hover:bg-red-100 transition-colors">
-            <Trash2 className="w-4 h-4" />
+          <button onClick={handleDelete} className="inline-flex items-center gap-1.5 h-8 sm:h-9 rounded-xl bg-red-50 text-red-600 px-2.5 sm:px-3 text-xs sm:text-sm font-semibold shadow-sm border border-red-100 hover:bg-red-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer">
+            <Trash2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
             Delete
           </button>
-          <Badge variant="outline" className={`px-3 py-1 text-sm font-semibold
+          <Badge variant="outline" className={`inline-flex items-center h-8 sm:h-9 px-2.5 sm:px-3 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0
             ${isDelivered ? 'bg-green-50 text-green-700 border-green-200' : 'bg-blue-50 text-blue-700 border-blue-200'}`}>
-            <span className={`w-2 h-2 rounded-full mr-2 ${isDelivered ? 'bg-green-500' : 'bg-blue-500 animate-pulse'}`}></span>
+            <span className={`w-2 h-2 rounded-full mr-2 shrink-0 ${isDelivered ? 'bg-green-500' : 'bg-blue-500 animate-pulse'}`}></span>
             {shipment.current_status}
           </Badge>
         </div>
@@ -1473,7 +1499,7 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
         {/* Left Column (2 cols on xl): Shipment Details, Contact Details, Financials, Package Details */}
         <div ref={leftColRef} className="contents xl:flex xl:flex-col xl:col-span-2 xl:gap-6">
           {/* Shipment Details */}
-          <div className="order-2 xl:order-none">
+          <div className="order-3 xl:order-none">
             <div className="bg-white rounded-3xl p-6 sm:p-8 border border-gray-100 shadow-sm">
               <div className="flex justify-between items-center mb-6">
                  <div className="flex items-center gap-2">
@@ -1708,7 +1734,7 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
           </div>
 
           {/* Contact Details, Financials, Package Details & Save Button */}
-          <form onSubmit={handleUpdate} className="order-3 xl:order-none flex flex-col gap-6 opacity-100 transition-opacity" >
+          <form onSubmit={handleUpdate} className="order-4 xl:order-none flex flex-col gap-6 opacity-100 transition-opacity" >
           {/* Same Sender and Receiver Details Full-Width Checkbox */}
             {!isDelivered && (
               <div className="w-full">
@@ -2133,7 +2159,7 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
           <div
             ref={timelineCardRef}
             style={timelineHeight ? { height: `${timelineHeight}px`, maxHeight: `${timelineHeight}px` } : undefined}
-            className="order-4 xl:order-none bg-white rounded-3xl p-6 sm:p-8 border border-gray-100 shadow-sm flex flex-col flex-1 min-h-[440px] max-h-[560px] xl:max-h-none xl:min-h-0 overflow-hidden"
+            className="order-2 xl:order-none bg-white rounded-3xl p-6 sm:p-8 border border-gray-100 shadow-sm flex flex-col flex-1 min-h-[440px] max-h-[560px] xl:max-h-none xl:min-h-0 overflow-hidden"
           >
             <div className="flex items-center justify-between mb-6 shrink-0">
               <div className="flex items-center gap-3">
@@ -2359,11 +2385,11 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
       {/* Tracking Attention Warning Modal */}
       <TrackingAlertModal
         open={alertModalOpen}
-        alerts={shipmentAlert && !snoozedKeys.has(shipmentAlert.snoozeKey) ? [shipmentAlert] : shipmentAlert ? [shipmentAlert] : []}
-        hasSnoozedAlerts={Boolean(shipmentAlert && snoozedKeys.has(shipmentAlert.snoozeKey))}
+        alerts={shipmentAlert ? [shipmentAlert] : []}
+        hasSnoozedAlerts={Boolean(shipmentAlert && isTrackingAlertSnoozed(shipmentAlert, snoozedKeys))}
         onClose={() => setAlertModalOpen(false)}
         onRetrySync={async () => {
-          await handleSyncTracking();
+          await executeSyncTracking(true);
         }}
         onChangeCarrier={() => {
           setAlertModalOpen(false);
@@ -2372,17 +2398,17 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
             setTimeout(() => {
               officialTrackingInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
               officialTrackingInputRef.current?.focus();
-            }, 120);
+            }, 140);
           }
         }}
         onUpdateManually={() => {
           setAlertModalOpen(false);
           setTimeout(() => {
             updateStatusRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          }, 120);
+          }, 140);
         }}
         onSnooze={(snoozeKey) => {
-          snoozeTrackingAlertKey(snoozeKey);
+          snoozeTrackingAlertKey(snoozeKey, undefined, shipmentAlert?.shipment.id ?? shipment.id);
           setSnoozedKeys(getSnoozedAlertKeys());
           setAlertModalOpen(false);
         }}

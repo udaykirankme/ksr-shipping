@@ -311,11 +311,13 @@ export function aggregateTrackingHistory(
     occurredAt: Date;
     packageId: string | null;
     isManual: boolean;
+    sourceIndex: number;
   }
 
   const validScans: ParsedScan[] = [];
 
-  for (const evt of dedupedScans) {
+  for (let evtIdx = 0; evtIdx < dedupedScans.length; evtIdx++) {
+    const evt = dedupedScans[evtIdx];
     const isManual = Boolean(evt.is_manual);
     const noteForCheck = isManual ? undefined : evt.note;
 
@@ -373,7 +375,8 @@ export function aggregateTrackingHistory(
       headline,
       occurredAt,
       packageId,
-      isManual
+      isManual,
+      sourceIndex: evtIdx,
     });
   }
 
@@ -381,8 +384,13 @@ export function aggregateTrackingHistory(
     return [];
   }
 
-  // 3. Sort scans chronologically ASCENDING (oldest first) to trace physical logistics flow
-  validScans.sort((a, b) => a.occurredAt.getTime() - b.occurredAt.getTime());
+  // 3. Sort scans chronologically ASCENDING (oldest first) while preserving reverse-chronological
+  // DB sequence (index 0 = newest, index N-1 = oldest) when timestamps match.
+  validScans.sort((a, b) => {
+    const diff = a.occurredAt.getTime() - b.occurredAt.getTime();
+    if (diff !== 0) return diff;
+    return b.sourceIndex - a.sourceIndex;
+  });
 
   // 4. State Machine Clustering: Trace active occurrences and boundaries
   interface TempOccurrence {
@@ -395,11 +403,13 @@ export function aggregateTrackingHistory(
     lastOccurredAt: Date;
     packageIds: Set<string>;
     items: ParsedScan[];
+    completionSeq: number;
   }
 
   const completedOccurrences: TempOccurrence[] = [];
   const activeOccurrences = new Map<string, TempOccurrence>();
   let currentActiveFacility: string | null = null;
+  let nextCompletionSeq = 0;
 
   for (const scan of validScans) {
     const facilityNorm = scan.location.toLowerCase();
@@ -423,12 +433,21 @@ export function aggregateTrackingHistory(
       currentActiveFacility = facilityNorm;
     }
 
-    // Boundary Check 2: Terminal milestone (OFD or Delivered) seals prior facility operations
+    // Boundary Check 2: Terminal milestone (OFD or Delivered) seals prior facility operations,
+    // and returning from OFD back to In Transit seals any open OFD occurrence.
     if (isOutForDeliveryOrDelivered) {
       for (const occ of Array.from(activeOccurrences.values())) {
         completedOccurrences.push(occ);
       }
       activeOccurrences.clear();
+    } else {
+      for (const [key, occ] of Array.from(activeOccurrences.entries())) {
+        const occStatusNorm = occ.status.toLowerCase();
+        if (occStatusNorm.includes('out for delivery') || occStatusNorm.includes('delivered')) {
+          completedOccurrences.push(occ);
+          activeOccurrences.delete(key);
+        }
+      }
     }
 
     // Boundary Check 3: Departure from the facility seals intake/handling occurrences
@@ -456,8 +475,9 @@ export function aggregateTrackingHistory(
       if (scan.occurredAt.getTime() < existing.firstOccurredAt.getTime()) {
         existing.firstOccurredAt = scan.occurredAt;
       }
-      if (scan.occurredAt.getTime() > existing.lastOccurredAt.getTime()) {
+      if (scan.occurredAt.getTime() >= existing.lastOccurredAt.getTime()) {
         existing.lastOccurredAt = scan.occurredAt;
+        existing.completionSeq = nextCompletionSeq++;
       }
       if (scan.packageId) {
         existing.packageIds.add(scan.packageId);
@@ -478,7 +498,8 @@ export function aggregateTrackingHistory(
         firstOccurredAt: scan.occurredAt,
         lastOccurredAt: scan.occurredAt,
         packageIds: new Set<string>(),
-        items: [scan]
+        items: [scan],
+        completionSeq: nextCompletionSeq++,
       };
       if (scan.packageId) {
         newOcc.packageIds.add(scan.packageId);
@@ -497,11 +518,19 @@ export function aggregateTrackingHistory(
   }
 
   // 5. Sort occurrences chronologically DESCENDING (newest occurrence first) for customer tracking view
-  completedOccurrences.sort((a, b) => b.lastOccurredAt.getTime() - a.lastOccurredAt.getTime());
+  completedOccurrences.sort((a, b) => {
+    const diff = b.lastOccurredAt.getTime() - a.lastOccurredAt.getTime();
+    if (diff !== 0) return diff;
+    return b.completionSeq - a.completionSeq;
+  });
 
   // 6. Map to final AggregatedTrackingGroup structure
   return completedOccurrences.map((occ, idx) => {
-    occ.items.sort((a, b) => b.occurredAt.getTime() - a.occurredAt.getTime());
+    occ.items.sort((a, b) => {
+      const diff = b.occurredAt.getTime() - a.occurredAt.getTime();
+      if (diff !== 0) return diff;
+      return a.sourceIndex - b.sourceIndex;
+    });
 
     let distinctCount = occ.packageIds.size;
     if (options.maxShipmentPackages && options.maxShipmentPackages > 0 && distinctCount > options.maxShipmentPackages) {

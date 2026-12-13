@@ -42,6 +42,21 @@ export function TrackingAlertModal({
   const [syncMessage, setSyncMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
   useEffect(() => {
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("ksr-tracking-modal-state", { detail: { open } })
+      );
+    }
+    return () => {
+      if (typeof window !== "undefined" && open) {
+        window.dispatchEvent(
+          new CustomEvent("ksr-tracking-modal-state", { detail: { open: false } })
+        );
+      }
+    };
+  }, [open]);
+
+  useEffect(() => {
     if (!open) {
       setSyncMessage(null);
       return;

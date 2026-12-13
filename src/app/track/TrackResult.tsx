@@ -856,14 +856,25 @@ export default function TrackResult({
       return buckets;
     }
 
-    // Sort chronological ascending (oldest first) to evaluate monotonic stage progression
-    const chronological = [...aggregatedGroups].sort(
-      (a, b) => a.last_occurred_at.getTime() - b.last_occurred_at.getTime()
-    );
+    // aggregatedGroups is sorted newest-first; reverse equal-timestamp ties for chronological trace
+    const chronological = aggregatedGroups
+      .map((group, descIdx) => ({ group, descIdx }))
+      .sort((a, b) => {
+        const diff = a.group.last_occurred_at.getTime() - b.group.last_occurred_at.getTime();
+        if (diff !== 0) return diff;
+        return b.descIdx - a.descIdx;
+      });
 
     let activeMilestone = 0;
+    const bucketEntries: Record<number, Array<{ group: (typeof aggregatedGroups)[number]; ascSeq: number }>> = {
+      0: [],
+      1: [],
+      2: [],
+      3: [],
+      4: [],
+    };
 
-    for (const g of chronological) {
+    chronological.forEach(({ group: g }, ascSeq) => {
       const isManual = Boolean(g.events[0]?.is_manual);
       const rawStage = getMilestoneStageIndex(
         g.status,
@@ -872,7 +883,9 @@ export default function TrackResult({
         isDelhivery
       );
 
-      if (rawStage > activeMilestone) {
+      if (rawStage >= 2) {
+        activeMilestone = rawStage;
+      } else if (rawStage > activeMilestone) {
         activeMilestone = rawStage;
       }
 
@@ -884,14 +897,17 @@ export default function TrackResult({
           ? activeMilestone
           : rawStage;
 
-      buckets[assignedStage].push(g);
-    }
+      bucketEntries[assignedStage].push({ group: g, ascSeq });
+    });
 
-    // Sort each bucket newest first (reverse chronological) for timeline rendering
+    // Sort each bucket newest first (reverse chronological), preserving ascending sequence on ties
     for (let i = 0; i <= 4; i++) {
-      buckets[i].sort(
-        (a, b) => b.last_occurred_at.getTime() - a.last_occurred_at.getTime()
-      );
+      bucketEntries[i].sort((a, b) => {
+        const diff = b.group.last_occurred_at.getTime() - a.group.last_occurred_at.getTime();
+        if (diff !== 0) return diff;
+        return b.ascSeq - a.ascSeq;
+      });
+      buckets[i] = bucketEntries[i].map((entry) => entry.group);
     }
 
     return buckets;

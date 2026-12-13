@@ -75,6 +75,7 @@ const SEVERITY_BADGE_CLASSES: Record<AdminAlertItem["severity"], string> = {
 interface AlertCardProps {
   group: AdminAlertCardGroup;
   filter: AlertStatusFilter;
+  isHighlighted: boolean;
   busyKey: string | null;
   syncingShipmentId: string | null;
   openNoteKey: string | null;
@@ -92,6 +93,7 @@ interface AlertCardProps {
 function AlertCategoryCard({
   group,
   filter,
+  isHighlighted,
   busyKey,
   syncingShipmentId,
   openNoteKey,
@@ -111,7 +113,14 @@ function AlertCategoryCard({
   });
 
   return (
-    <section className="bg-white rounded-3xl p-5 sm:p-6 border border-gray-100 shadow-xs space-y-4">
+    <section
+      id={group.category}
+      className={`bg-white rounded-3xl p-5 sm:p-6 border shadow-xs space-y-4 scroll-mt-6 transition-all ${
+        isHighlighted
+          ? "border-orange-400 ring-2 ring-orange-200 shadow-md"
+          : "border-gray-100"
+      }`}
+    >
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-gray-100">
         <div className="flex items-start gap-3 min-w-0">
           <div
@@ -347,6 +356,7 @@ export function AlertsClient({
   const [syncingShipmentId, setSyncingShipmentId] = useState<string | null>(null);
   const [openNoteKey, setOpenNoteKey] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
+  const [focusedCard, setFocusedCard] = useState<AdminAlertCategory | null>(null);
 
   const loadOverview = useCallback(async (showSpinner = true) => {
     if (showSpinner) setLoading(true);
@@ -367,6 +377,39 @@ export function AlertsClient({
   useEffect(() => {
     loadOverview(!initialData);
   }, [loadOverview, initialData]);
+
+  useEffect(() => {
+    if (!data || typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const candidate = (params.get("card") || window.location.hash.replace(/^#/, "")).trim();
+    const validCategories: AdminAlertCategory[] = [
+      "automation_no_update",
+      "pending_profit",
+      "zero_negative_profit",
+      "inactive_customer",
+      "profit_period",
+    ];
+    if (!validCategories.includes(candidate as AdminAlertCategory)) return;
+
+    const targetCategory = candidate as AdminAlertCategory;
+    setFocusedCard(targetCategory);
+
+    const scrollTimer = window.setTimeout(() => {
+      document.getElementById(targetCategory)?.scrollIntoView({
+        behavior: "smooth",
+        block: "start",
+      });
+    }, 80);
+
+    const clearHighlightTimer = window.setTimeout(() => {
+      setFocusedCard((prev) => (prev === targetCategory ? null : prev));
+    }, 3500);
+
+    return () => {
+      window.clearTimeout(scrollTimer);
+      window.clearTimeout(clearHighlightTimer);
+    };
+  }, [data]);
 
   const handleToggleNote = (alertKey: string, initialNote?: string | null) => {
     if (openNoteKey === alertKey) {
@@ -579,6 +622,7 @@ export function AlertsClient({
               key={group.category}
               group={group}
               filter={filter}
+              isHighlighted={focusedCard === group.category}
               busyKey={busyKey}
               syncingShipmentId={syncingShipmentId}
               openNoteKey={openNoteKey}

@@ -278,6 +278,7 @@ export async function applyTrackingMoreUpdate(
             location: cp.location || null,
             note: cp.note,
             occurred_at: cp.occurred_at,
+            created_at: new Date(now.getTime() + newEventsInserted),
           },
         });
         matchedExistingIds.add(created.id);
@@ -307,7 +308,9 @@ export async function applyTrackingMoreUpdate(
           highestAchievedEvent = evt;
         } else if (
           evtRank === currentRank &&
-          evt.occurred_at.getTime() > highestAchievedEvent.occurred_at.getTime() &&
+          (evt.occurred_at.getTime() > highestAchievedEvent.occurred_at.getTime() ||
+            (evt.occurred_at.getTime() === highestAchievedEvent.occurred_at.getTime() &&
+              evt.created_at.getTime() > highestAchievedEvent.created_at.getTime())) &&
           (evtRank < 100 || evt.status === highestAchievedEvent.status)
         ) {
           highestAchievedEvent = evt;
@@ -323,6 +326,9 @@ export async function applyTrackingMoreUpdate(
       const historyRank = highestAchievedEvent
         ? getStatusRank(highestAchievedEvent.status, highestAchievedEvent.note)
         : 0;
+      const latestRank = chronologicallyLatest
+        ? getStatusRank(chronologicallyLatest.status, chronologicallyLatest.note)
+        : 0;
       const overallRank = getStatusRank(normalized.current_status);
 
       let candidateStatus = highestAchievedEvent?.status || freshShipment.current_status;
@@ -333,6 +339,23 @@ export async function applyTrackingMoreUpdate(
       }
 
       const isExistingDelivered = freshShipment.current_status.trim().toLowerCase() === 'delivered';
+      const hasDeliveredInHistory = historyRank >= 100 && !isCancelledOrReturnedStatus(highestAchievedEvent?.status);
+
+      // When not Delivered, a newer active transit/OFD checkpoint (e.g. Out For Delivery -> In Transit
+      // or Delivery Exception -> In Transit) reflects the shipment's actual operational state.
+      const allowLatestOperationalTransition =
+        !isExistingDelivered &&
+        !hasDeliveredInHistory &&
+        chronologicallyLatest !== null &&
+        latestRank >= 60 &&
+        latestRank < 100 &&
+        chronologicallyLatest.status !== freshShipment.current_status;
+
+      if (allowLatestOperationalTransition && chronologicallyLatest) {
+        candidateStatus = chronologicallyLatest.status;
+        candidateRank = latestRank;
+      }
+
       const allowTerminalOverride =
         !isExistingDelivered ||
         candidateStatus === 'Delivered' ||
@@ -354,6 +377,7 @@ export async function applyTrackingMoreUpdate(
           (candidateRank === existingRank &&
             candidateStatus !== freshShipment.current_status &&
             candidateRank < 100) ||
+          allowLatestOperationalTransition ||
           shouldReconcileDowngradedStatus)
       ) {
         updateData.current_status = candidateStatus;

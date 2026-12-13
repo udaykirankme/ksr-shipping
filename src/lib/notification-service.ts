@@ -42,12 +42,15 @@ interface UnreadCounts {
 let cachedUnreadCounts: UnreadCounts | null = null;
 let lastUnreadFetchTime = 0;
 let inFlightUnreadPromise: Promise<UnreadCounts> | null = null;
+let unreadCacheEpoch = 0;
 const UNREAD_CACHE_TTL_MS = 10000; // 10 seconds cache to deduplicate simultaneous requests
 
 export const notificationService = {
   invalidateCache() {
+    unreadCacheEpoch += 1;
     cachedUnreadCounts = null;
     lastUnreadFetchTime = 0;
+    inFlightUnreadPromise = null;
   },
 
   async getUnreadCounts(): Promise<UnreadCounts> {
@@ -60,6 +63,7 @@ export const notificationService = {
       return inFlightUnreadPromise;
     }
 
+    const requestEpoch = unreadCacheEpoch;
     inFlightUnreadPromise = (async () => {
       try {
         const data = await apiFetch(`${API_BASE}/notifications/unread-count`, {
@@ -72,8 +76,10 @@ export const notificationService = {
           unreadContacts: resData?.unreadContacts ?? 0,
           unreadAlerts: resData?.unreadAlerts ?? 0,
         };
-        cachedUnreadCounts = result;
-        lastUnreadFetchTime = Date.now();
+        if (requestEpoch === unreadCacheEpoch) {
+          cachedUnreadCounts = result;
+          lastUnreadFetchTime = Date.now();
+        }
         return result;
       } catch {
         return (
@@ -85,7 +91,9 @@ export const notificationService = {
           }
         );
       } finally {
-        inFlightUnreadPromise = null;
+        if (requestEpoch === unreadCacheEpoch) {
+          inFlightUnreadPromise = null;
+        }
       }
     })();
 

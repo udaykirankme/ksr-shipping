@@ -882,7 +882,7 @@ export function normalizeTrackingMorePayload(
     (receiverTzInfo.country === 'US' ? receiverTzInfo.timeZone : null) ||
     null;
 
-  const dedupedCheckpoints: NormalizedTrackingMoreCheckpoint[] = [];
+  const indexedCheckpoints: Array<NormalizedTrackingMoreCheckpoint & { _rawIdx: number }> = [];
   const seenKeys = new Set<string>();
 
   for (let idx = 0; idx < preparedEvents.length; idx++) {
@@ -943,17 +943,31 @@ export function normalizeTrackingMorePayload(
     }
     seenKeys.add(dedupKey);
 
-    dedupedCheckpoints.push({
+    indexedCheckpoints.push({
       status: mappedStatus,
       location: cleanLocation,
       note: finalNote,
       occurred_at: occurredAt,
       raw_status: cpStatus || 'unknown',
+      _rawIdx: idx,
     });
   }
 
-  // Sort chronologically ascending (oldest first)
-  dedupedCheckpoints.sort((a, b) => a.occurred_at.getTime() - b.occurred_at.getTime());
+  // Detect whether the upstream carrier returned events newest-first (standard in TrackingMore V5)
+  // so equal-timestamp events preserve true carrier order when sorted oldest-first.
+  const firstTime = indexedCheckpoints[0]?.occurred_at.getTime() ?? 0;
+  const lastTime = indexedCheckpoints[indexedCheckpoints.length - 1]?.occurred_at.getTime() ?? 0;
+  const isInputReverseChronological = firstTime >= lastTime;
+
+  indexedCheckpoints.sort((a, b) => {
+    const diff = a.occurred_at.getTime() - b.occurred_at.getTime();
+    if (diff !== 0) return diff;
+    return isInputReverseChronological ? b._rawIdx - a._rawIdx : a._rawIdx - b._rawIdx;
+  });
+
+  const dedupedCheckpoints: NormalizedTrackingMoreCheckpoint[] = indexedCheckpoints.map(
+    ({ _rawIdx: _omitIdx, ...checkpoint }) => checkpoint
+  );
 
   const latestCheckpoint =
     dedupedCheckpoints.length > 0 ? dedupedCheckpoints[dedupedCheckpoints.length - 1] : null;
