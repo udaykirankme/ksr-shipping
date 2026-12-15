@@ -3,6 +3,7 @@ import { runWithShipmentLock } from '@/lib/concurrency';
 import { getStatusRank } from '@/lib/courier/types';
 import { isCancelledOrReturnedStatus } from '@/lib/courier/normalization';
 import { normalizeNoteForComparison } from '@/lib/courier/identity';
+import { translateCarrierCheckpointText } from '@/lib/courier/checkpoint-translation';
 import { parseCalendarDate } from '@/lib/datetime';
 import { getTrackingMode, getTrackingMoreCode } from '@/lib/courier/registry';
 import {
@@ -48,10 +49,10 @@ function isSameLocationAndNote(
     return false;
   }
   const existingNote = normalizeNoteForComparison(
-    stripGluedTrackingMoreFragments(existing.note || '')
+    translateCarrierCheckpointText(stripGluedTrackingMoreFragments(existing.note || ''))
   );
   const incomingNote = normalizeNoteForComparison(
-    stripGluedTrackingMoreFragments(incoming.note || '')
+    translateCarrierCheckpointText(stripGluedTrackingMoreFragments(incoming.note || ''))
   );
   return (!existingNote && !incomingNote) || existingNote === incomingNote;
 }

@@ -1,5 +1,6 @@
 import { isExceptionStatus, isRoutineOperationalStatus, normalizeOperationalStatus } from './normalization';
 import { toTitleCase } from './aggregation';
+import { translateCarrierCheckpointText } from './checkpoint-translation';
 
 export interface IncomingTrackingEvent {
   status: string;
@@ -38,7 +39,7 @@ export function normalizeNoteForComparison(note: string | null | undefined): str
   n = n.replace(/^webhook update:\s*/i, '');
   n = n.replace(/^external update:\s*/i, '');
   n = n.replace(/^updated by automated sync\s*/i, '');
-  return n.trim();
+  return translateCarrierCheckpointText(n).toLowerCase().trim();
 }
 
 /**
@@ -81,7 +82,7 @@ export function sanitizeCustomerHistoryNote(note: string | null | undefined): st
   if (upper === 'DL') return 'Delivered';
   if (upper === 'OFD') return 'Out For Delivery';
 
-  return n.trim();
+  return translateCarrierCheckpointText(n.trim());
 }
 
 /**

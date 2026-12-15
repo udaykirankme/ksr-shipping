@@ -928,6 +928,19 @@ router.post('/shipments', async (req, res) => {
       }
     }
 
+    if (
+      getTrackingMoreCode(data.service) === 'dpd' &&
+      (!data.receiver_pincode || !String(data.receiver_pincode).trim())
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Receiver pincode is required for DPD shipments',
+      });
+    }
+    if (typeof data.receiver_pincode === 'string') {
+      data.receiver_pincode = data.receiver_pincode.trim() || null;
+    }
+
     if (data.medium && !['Surface', 'Air'].includes(data.medium)) {
       return res.status(400).json({ success: false, message: 'Medium must be either Surface or Air' });
     }
@@ -1194,6 +1207,22 @@ router.put('/shipments/:id', async (req, res) => {
       if (updateData[field] === undefined || updateData[field] === null || updateData[field] === '') {
         return res.status(400).json({ success: false, message: `Field ${field} is required` });
       }
+    }
+
+    const effectiveService = updateData.service || current.service;
+    const effectiveReceiverPincode =
+      updateData.receiver_pincode !== undefined ? updateData.receiver_pincode : current.receiver_pincode;
+    if (
+      getTrackingMoreCode(effectiveService) === 'dpd' &&
+      (!effectiveReceiverPincode || !String(effectiveReceiverPincode).trim())
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Receiver pincode is required for DPD shipments',
+      });
+    }
+    if (typeof updateData.receiver_pincode === 'string') {
+      updateData.receiver_pincode = updateData.receiver_pincode.trim() || null;
     }
     
     if (updateData.medium && !['Surface', 'Air'].includes(updateData.medium)) {

@@ -1330,27 +1330,29 @@ export default function TrackResult({
                             </div>
                           )}
 
-                          <button
-                            type="button"
-                            onClick={() => toggleStage(i)}
-                            aria-expanded={isExpanded}
-                            aria-label={`${isExpanded ? "Hide" : "View"} details for ${stage.label}`}
-                            className={cn(
-                              "inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer focus:outline-none focus:ring-2 focus:ring-orange-400/50",
-                              isExpanded
-                                ? "bg-gray-100 text-gray-700 hover:bg-gray-200"
-                                : isCurrentActive
-                                  ? "bg-orange-500 hover:bg-orange-600 text-white shadow-xs"
-                                  : "bg-orange-50 text-orange-600 hover:bg-orange-100 border border-orange-200/80"
-                            )}
-                          >
-                            <span>{isExpanded ? "Hide Details" : "View Details"}</span>
-                            {isExpanded ? (
-                              <ChevronUp className="w-3.5 h-3.5" />
-                            ) : (
-                              <ChevronDown className="w-3.5 h-3.5" />
-                            )}
-                          </button>
+                          {stageEvents.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => toggleStage(i)}
+                              aria-expanded={isExpanded}
+                              aria-label={`${isExpanded ? "Hide" : "View"} details for ${stage.label}`}
+                              className={cn(
+                                "inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer focus:outline-none focus:ring-2 focus:ring-orange-400/50",
+                                isExpanded
+                                  ? "bg-gray-100 text-gray-700 hover:bg-gray-200"
+                                  : isCurrentActive
+                                    ? "bg-orange-500 hover:bg-orange-600 text-white shadow-xs"
+                                    : "bg-orange-50 text-orange-600 hover:bg-orange-100 border border-orange-200/80"
+                              )}
+                            >
+                              <span>{isExpanded ? "Hide Details" : "View Details"}</span>
+                              {isExpanded ? (
+                                <ChevronUp className="w-3.5 h-3.5" />
+                              ) : (
+                                <ChevronDown className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          )}
                         </div>
                       </div>
 
@@ -1479,7 +1481,7 @@ export default function TrackResult({
                       {/* INDEPENDENT COLLAPSIBLE AREA FOR MILESTONE EVENT LOGS          */}
                       {/* ============================================================== */}
                       <AnimatePresence initial={false}>
-                        {isExpanded && (
+                        {isExpanded && stageEvents.length > 0 && (
                           <motion.div
                             key={`milestone-content-${i}`}
                             initial={{ height: 0, opacity: 0 }}

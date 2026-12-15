@@ -1,6 +1,7 @@
 import { parseCalendarDate } from '@/lib/datetime';
 import { KSRTrackingStatus } from './types';
 import type { TrackingMoreV5Event, TrackingMoreV5Package } from '@/server/services/trackingmore';
+import { translateCarrierCheckpointText } from './checkpoint-translation';
 
 function classifyRoutineCheckpointText(combined: string): KSRTrackingStatus | string | null {
   const hasCompletedPickup =
@@ -862,8 +863,10 @@ export function normalizeTrackingMorePayload(
         (cp as any).event_description ||
         (cp as any).details ||
         '';
-      const cleanDetail = stripGluedTrackingMoreFragments(
-        sanitizeTrackingMoreText(rawDetail, trackingNumber)
+      const cleanDetail = translateCarrierCheckpointText(
+        stripGluedTrackingMoreFragments(
+          sanitizeTrackingMoreText(rawDetail, trackingNumber)
+        )
       );
       const cleanLocation = buildV5EventLocation(cp, trackingNumber);
       const locationHint = [cp.location, cp.city, cp.state, cleanDetail]

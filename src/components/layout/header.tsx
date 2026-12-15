@@ -214,10 +214,43 @@ export function Header({ onMenuClick, mobileSidebarOpen = false, onDesktopMenuCl
           </Link>
 
           {/* Notification Bell Dropdown */}
-          <div className="relative" ref={dropdownRef}>
+          <div
+            className="relative"
+            ref={dropdownRef}
+            onKeyDown={(e) => {
+              if (!dropdownRef.current) return;
+              if (e.key === 'Escape' && isDropdownOpen) {
+                e.preventDefault();
+                setIsDropdownOpen(false);
+                (dropdownRef.current.querySelector('button') as HTMLElement | null)?.focus();
+                return;
+              }
+              if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                if (!isDropdownOpen && e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  handleToggleDropdown();
+                  return;
+                }
+                if (!isDropdownOpen) return;
+                const items = Array.from(
+                  dropdownRef.current.querySelectorAll<HTMLElement>('[data-notif-nav-item="true"]')
+                );
+                if (items.length === 0) return;
+                e.preventDefault();
+                const currentIndex = items.indexOf(document.activeElement as HTMLElement);
+                const nextIndex =
+                  e.key === 'ArrowDown'
+                    ? (currentIndex + 1) % items.length
+                    : (currentIndex - 1 + items.length) % items.length;
+                items[nextIndex]?.focus();
+              }
+            }}
+          >
             <button 
               type="button" 
               onClick={handleToggleDropdown}
+              aria-expanded={isDropdownOpen}
+              aria-haspopup="menu"
               className="-m-2.5 p-2.5 text-gray-400 hover:text-gray-500 relative transition-colors"
             >
               <span className="sr-only">View notifications</span>
@@ -252,9 +285,18 @@ export function Header({ onMenuClick, mobileSidebarOpen = false, onDesktopMenuCl
                       {notifications.map((notif) => (
                         <div 
                           key={notif.id}
+                          role="button"
+                          tabIndex={0}
+                          data-notif-nav-item="true"
                           onClick={() => handleNotificationClick(notif)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              handleNotificationClick(notif);
+                            }
+                          }}
                           className={cn(
-                            "p-4 hover:bg-gray-50 cursor-pointer transition-colors flex gap-3 relative group",
+                            "p-4 hover:bg-gray-50 focus:bg-orange-50/60 outline-none cursor-pointer transition-colors flex gap-3 relative group",
                             !notif.read_at ? "bg-orange-50/30" : ""
                           )}
                         >
@@ -296,8 +338,9 @@ export function Header({ onMenuClick, mobileSidebarOpen = false, onDesktopMenuCl
                 <div className="p-3 border-t border-gray-100 bg-gray-50/50 text-center">
                   <Link 
                     href="/admin/dashboard/notifications" 
+                    data-notif-nav-item="true"
                     onClick={() => setIsDropdownOpen(false)}
-                    className="text-sm text-orange-600 hover:text-orange-700 font-medium"
+                    className="text-sm text-orange-600 hover:text-orange-700 focus:underline outline-none font-medium"
                   >
                     View All Notifications
                   </Link>

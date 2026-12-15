@@ -716,6 +716,11 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
       return;
     }
 
+    if (getTrackingMoreCode(formData.service) === 'dpd' && !String(formData.receiver_pincode || '').trim()) {
+      setError('Receiver Pincode is required for DPD shipments');
+      return;
+    }
+
     setLoading(true);
 
     try {
@@ -1855,11 +1860,15 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
                       <label className="block text-sm font-medium text-gray-700 mb-2">
                         Pincode
                         {getTrackingMoreCode(formData.service) === 'dpd' && (
-                          <span className="ml-1.5 text-[11px] font-semibold text-orange-600">(Recommended for DPD)</span>
+                          <>
+                            {' '}<span className="text-red-500">*</span>
+                            <span className="ml-1.5 text-[11px] font-semibold text-orange-600">(Required for DPD)</span>
+                          </>
                         )}
                       </label>
                       <input
                         name="receiver_pincode"
+                        required={getTrackingMoreCode(formData.service) === 'dpd'}
                         value={formData.receiver_pincode || ''}
                         onChange={handleChange}
                         disabled={isDelivered || !isEditing}

@@ -118,6 +118,9 @@ export function ShipmentListClient({
   const [exportOpen, setExportOpen] = useState(false);
   const [navigatingId, setNavigatingId] = useState<string | null>(null);
   const exportRef = useRef<HTMLDivElement | null>(null);
+  const exportButtonRef = useRef<HTMLButtonElement | null>(null);
+  const exportItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const [exportFocusIdx, setExportFocusIdx] = useState<number>(-1);
   
   const limit = 50;
   const [page, setPage] = useState(1);
@@ -572,15 +575,76 @@ const handleStatusFilterChange = (val: string) => {
             <RefreshCw className={`w-4 h-4 shrink-0 ${loading ? 'animate-spin' : ''}`} />
           </Button>
 
-          <div ref={exportRef} className="relative shrink-0">
+          <div
+            ref={exportRef}
+            className="relative shrink-0"
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && exportOpen) {
+                e.preventDefault();
+                setExportOpen(false);
+                setExportFocusIdx(-1);
+                exportButtonRef.current?.focus();
+              } else if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                const items = exportItemRefs.current.filter((el): el is HTMLButtonElement => Boolean(el && el.offsetParent !== null));
+                if (!exportOpen) {
+                  setExportOpen(true);
+                  setExportFocusIdx(0);
+                  requestAnimationFrame(() => {
+                    const visibleItems = exportItemRefs.current.filter((el): el is HTMLButtonElement => Boolean(el && el.offsetParent !== null));
+                    visibleItems[0]?.focus();
+                  });
+                } else if (items.length > 0) {
+                  const nextIdx = (exportFocusIdx + 1) % items.length;
+                  setExportFocusIdx(nextIdx);
+                  items[nextIdx]?.focus();
+                }
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                const items = exportItemRefs.current.filter((el): el is HTMLButtonElement => Boolean(el && el.offsetParent !== null));
+                if (!exportOpen) {
+                  setExportOpen(true);
+                  requestAnimationFrame(() => {
+                    const visibleItems = exportItemRefs.current.filter((el): el is HTMLButtonElement => Boolean(el && el.offsetParent !== null));
+                    const lastIdx = visibleItems.length - 1;
+                    setExportFocusIdx(lastIdx);
+                    visibleItems[lastIdx]?.focus();
+                  });
+                } else if (items.length > 0) {
+                  const prevIdx = (exportFocusIdx - 1 + items.length) % items.length;
+                  setExportFocusIdx(prevIdx);
+                  items[prevIdx]?.focus();
+                }
+              } else if (e.key === 'Home' && exportOpen) {
+                e.preventDefault();
+                const items = exportItemRefs.current.filter((el): el is HTMLButtonElement => Boolean(el && el.offsetParent !== null));
+                if (items.length > 0) {
+                  setExportFocusIdx(0);
+                  items[0]?.focus();
+                }
+              } else if (e.key === 'End' && exportOpen) {
+                e.preventDefault();
+                const items = exportItemRefs.current.filter((el): el is HTMLButtonElement => Boolean(el && el.offsetParent !== null));
+                if (items.length > 0) {
+                  const lastIdx = items.length - 1;
+                  setExportFocusIdx(lastIdx);
+                  items[lastIdx]?.focus();
+                }
+              }
+            }}
+          >
             <Button 
+              ref={exportButtonRef}
               type="button"
               variant="outline" 
               size="sm"
-              onClick={() => setExportOpen((prev) => !prev)}
+              onClick={() => {
+                setExportOpen((prev) => !prev);
+                setExportFocusIdx(-1);
+              }}
               className="gap-1 sm:gap-2 h-9 sm:h-10 px-3 sm:px-4 border-orange-200 text-orange-600 hover:bg-orange-50 text-xs sm:text-sm select-none"
               aria-expanded={exportOpen}
-              aria-haspopup="true"
+              aria-haspopup="menu"
             >
               <Download className="w-4 h-4 shrink-0" />
               <span>Export</span>
@@ -589,24 +653,28 @@ const handleStatusFilterChange = (val: string) => {
             {exportOpen && (
               <>
                 {/* Desktop dropdown */}
-                <div className="hidden sm:block absolute right-0 mt-2 w-48 bg-white border border-gray-100 rounded-xl shadow-lg transition-all z-50 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+                <div role="menu" className="hidden sm:block absolute right-0 mt-2 w-48 bg-white border border-gray-100 rounded-xl shadow-lg transition-all z-50 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
                   <button 
+                    ref={(el) => { exportItemRefs.current[0] = el; }}
                     type="button"
+                    role="menuitem"
                     onClick={() => {
                       setExportOpen(false);
                       handleExport('current_month');
                     }} 
-                    className="w-full text-left px-4 py-2.5 text-sm hover:bg-orange-50 text-gray-700 transition-colors flex items-center justify-between"
+                    className="w-full text-left px-4 py-2.5 text-sm hover:bg-orange-50 focus:bg-orange-50 focus:text-orange-600 outline-none text-gray-700 transition-colors flex items-center justify-between"
                   >
                     <span>Current Month</span>
                   </button>
                   <button 
+                    ref={(el) => { exportItemRefs.current[1] = el; }}
                     type="button"
+                    role="menuitem"
                     onClick={() => {
                       setExportOpen(false);
                       handleExport('last_month');
                     }} 
-                    className="w-full text-left px-4 py-2.5 text-sm hover:bg-orange-50 text-gray-700 transition-colors flex items-center justify-between border-t border-gray-50"
+                    className="w-full text-left px-4 py-2.5 text-sm hover:bg-orange-50 focus:bg-orange-50 focus:text-orange-600 outline-none text-gray-700 transition-colors flex items-center justify-between border-t border-gray-50"
                   >
                     <span>Last Month</span>
                   </button>

@@ -1,6 +1,6 @@
 "use client";
 
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { apiFetch, API_HOST } from '@/lib/api-client';
 import { Sparkles, UserCheck, Users, AlertCircle, MapPin, Check } from 'lucide-react';
 
@@ -187,6 +187,13 @@ export function CustomerSuggestionDropdown({
   onHighlight,
   onSelect,
 }: CustomerDropdownProps) {
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  useEffect(() => {
+    if (!open || highlightedIndex < 0) return;
+    itemRefs.current[highlightedIndex]?.scrollIntoView({ block: 'nearest' });
+  }, [open, highlightedIndex, suggestions.length]);
+
   if (!open) return null;
   if (!loading && suggestions.length === 0) return null;
 
@@ -212,6 +219,9 @@ export function CustomerSuggestionDropdown({
             return (
               <button
                 key={customer.id}
+                ref={(el) => {
+                  itemRefs.current[index] = el;
+                }}
                 type="button"
                 role="option"
                 aria-selected={isHighlighted}
@@ -272,6 +282,13 @@ export function RecipientSuggestionDropdown({
   onHighlight,
   onSelect,
 }: RecipientDropdownProps) {
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  useEffect(() => {
+    if (!open || highlightedIndex < 0) return;
+    itemRefs.current[highlightedIndex]?.scrollIntoView({ block: 'nearest' });
+  }, [open, highlightedIndex, suggestions.length]);
+
   if (!open) return null;
   if (!loading && suggestions.length === 0) return null;
 
@@ -299,6 +316,9 @@ export function RecipientSuggestionDropdown({
             return (
               <button
                 key={`${key}-${index}`}
+                ref={(el) => {
+                  itemRefs.current[index] = el;
+                }}
                 type="button"
                 role="option"
                 aria-selected={isHighlighted}

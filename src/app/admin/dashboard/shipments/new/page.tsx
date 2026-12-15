@@ -713,6 +713,11 @@ export default function NewShipmentPage() {
       return;
     }
 
+    if (getTrackingMoreCode(formData.service) === 'dpd' && !formData.receiver_pincode?.trim()) {
+      setError('Receiver Pincode is required for DPD shipments');
+      return;
+    }
+
     if (!formData.num_packages || parseInt(formData.num_packages) <= 0 || isNaN(parseInt(formData.num_packages))) {
       setError('Number of Boxes is required and must be at least 1');
       return;
@@ -735,6 +740,7 @@ export default function NewShipmentPage() {
       const res = await shipmentService.createShipment({
         entry_type: 'shipment',
         ...formData,
+        receiver_pincode: formData.receiver_pincode?.trim() || null,
         weight: weightInKg,
         num_packages: parseInt(formData.num_packages),
         paid_amount: parseFloat(formData.paid_amount) || 0,
@@ -1487,10 +1493,19 @@ export default function NewShipmentPage() {
                       <label className="block text-sm font-medium text-gray-700 mb-2">
                         Pincode
                         {getTrackingMoreCode(formData.service) === 'dpd' && (
-                          <span className="ml-1.5 text-[11px] font-semibold text-orange-600">(Recommended for DPD)</span>
+                          <>
+                            {' '}<span className="text-red-500">*</span>
+                            <span className="ml-1.5 text-[11px] font-semibold text-orange-600">(Required for DPD)</span>
+                          </>
                         )}
                       </label>
-                      <input name="receiver_pincode" value={formData.receiver_pincode} onChange={handleChange} className="w-full rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all" />
+                      <input
+                        name="receiver_pincode"
+                        required={getTrackingMoreCode(formData.service) === 'dpd'}
+                        value={formData.receiver_pincode}
+                        onChange={handleChange}
+                        className="w-full rounded-xl border border-gray-200 px-4 py-2.5 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none transition-all"
+                      />
                     </div>
                   </div>
 
