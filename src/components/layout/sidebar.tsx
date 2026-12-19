@@ -17,6 +17,7 @@ import {
   Bell,
   AlertTriangle,
   BarChart3,
+  ScrollText,
   Settings,
   LogOut,
   X,
@@ -32,6 +33,7 @@ const navigation = [
   { name: "Notifications", href: "/admin/dashboard/notifications", icon: Bell },
   { name: "Alerts", href: "/admin/dashboard/alerts", icon: AlertTriangle },
   { name: "Reports", href: "/admin/dashboard/reports", icon: BarChart3 },
+  { name: "Documents", href: "/admin/dashboard/documents", icon: ScrollText },
 ];
 
 const bottomNavigation = [
