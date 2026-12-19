@@ -1,7 +1,11 @@
 "use client";
 
 import { formatCurrency, formatDate, formatDateTime } from "@/lib/format";
-import { FinancialMonthDetailData } from "@/lib/financial-reports";
+import {
+  FinancialMonthDetailData,
+  formatProfitDecisionLabel,
+  formatServiceThroughDisplayName,
+} from "@/lib/financial-reports";
 import { CustomerProfileData, formatKgs } from "@/components/reports/CustomerShared";
 
 function escapeHtml(text: string | number | null | undefined): string {
@@ -126,6 +130,21 @@ export function buildMonthEndSummaryHtml(detail: FinancialMonthDetailData): stri
     )
     .join("");
 
+  const serviceThroughRows = (detail.byServiceThrough || [])
+    .map(
+      (v) => `<tr>
+        <td><strong>${escapeHtml(formatServiceThroughDisplayName(v.vendor))}</strong></td>
+        <td class="num">${v.shipments}</td>
+        <td class="num">${escapeHtml(formatKgs(v.totalKgs))}</td>
+        <td class="num">${escapeHtml(formatCurrency(v.revenue))}</td>
+        <td class="num">${escapeHtml(formatCurrency(v.cost))}</td>
+        <td class="num ${v.profit < 0 ? "neg" : "pos"}">${escapeHtml(formatCurrency(v.profit))}</td>
+        <td class="num">${v.marginPct}%</td>
+        <td class="num">${v.profitPerKg !== null ? `${escapeHtml(formatCurrency(v.profitPerKg))}/kg` : "—"}</td>
+      </tr>`
+    )
+    .join("");
+
   const topCustRows = detail.topCustomers
     .map(
       (c, i) => `<tr>
@@ -146,10 +165,12 @@ export function buildMonthEndSummaryHtml(detail: FinancialMonthDetailData): stri
         <td><strong>${escapeHtml(s.sender_name)}</strong><br/><span class="mono">${escapeHtml(s.sender_phone)}</span></td>
         <td><strong>${escapeHtml(s.receiver_name)}</strong><br/><span class="mono">${escapeHtml(s.receiver_phone)}</span><br/>${escapeHtml(s.receiver_city !== "—" ? s.receiver_city : s.destination)} (${escapeHtml(s.country)})</td>
         <td>${escapeHtml(s.service)}</td>
+        <td>${escapeHtml(s.service_through ? formatServiceThroughDisplayName(s.service_through) : "—")}</td>
         <td class="num">${escapeHtml(formatKgs(s.weight))}</td>
         <td class="num">${escapeHtml(formatCurrency(s.revenue))}</td>
         <td class="num">${escapeHtml(formatCurrency(s.cost))}</td>
         <td class="num ${s.profit < 0 ? "neg" : "pos"}">${escapeHtml(formatCurrency(s.profit))}</td>
+        <td>${escapeHtml(formatProfitDecisionLabel(s.profit_decision))}</td>
         <td>${escapeHtml(s.current_status)}</td>
       </tr>`
     )
@@ -202,22 +223,33 @@ export function buildMonthEndSummaryHtml(detail: FinancialMonthDetailData): stri
     </div>
   </div>
 
+  ${
+    serviceThroughRows
+      ? `<h3>By Service Through (${detail.byServiceThrough.length} ${detail.byServiceThrough.length === 1 ? "vendor" : "vendors"})</h3>
+  <table>
+    <thead><tr><th>Vendor</th><th class="num">Shipments</th><th class="num">KGS</th><th class="num">Revenue</th><th class="num">Cost</th><th class="num">Profit</th><th class="num">Margin</th><th class="num">Profit/kg</th></tr></thead>
+    <tbody>${serviceThroughRows}</tbody>
+  </table>`
+      : ""
+  }
+
   <h3>Monthly Shipment Ledger (${detail.shipments.length})</h3>
   <table>
     <thead>
       <tr>
-        <th>Date (IST)</th><th>Tracking ID</th><th>Sender &amp; Mobile</th><th>Receiver &amp; Destination</th><th>Carrier</th>
-        <th class="num">KGS</th><th class="num">Revenue</th><th class="num">Cost</th><th class="num">Profit</th><th>Status</th>
+        <th>Date (IST)</th><th>Tracking ID</th><th>Sender &amp; Mobile</th><th>Receiver &amp; Destination</th><th>Carrier</th><th>Service Through</th>
+        <th class="num">KGS</th><th class="num">Revenue</th><th class="num">Cost</th><th class="num">Profit</th><th>Profit Decision</th><th>Status</th>
       </tr>
     </thead>
-    <tbody>${shipmentRows || '<tr><td colspan="10">No shipments recorded</td></tr>'}</tbody>
+    <tbody>${shipmentRows || '<tr><td colspan="12">No shipments recorded</td></tr>'}</tbody>
     <tfoot>
       <tr class="tfoot">
-        <td colspan="5">Monthly Total (${detail.metrics.shipments} shipments)</td>
+        <td colspan="6">Monthly Total (${detail.metrics.shipments} shipments)</td>
         <td class="num">${escapeHtml(formatKgs(detail.metrics.totalKgs))}</td>
         <td class="num">${escapeHtml(formatCurrency(detail.metrics.revenue))}</td>
         <td class="num">${escapeHtml(formatCurrency(detail.metrics.cost))}</td>
         <td class="num ${detail.metrics.profit < 0 ? "neg" : "pos"}">${escapeHtml(formatCurrency(detail.metrics.profit))}</td>
+        <td>—</td>
         <td>Margin ${detail.metrics.marginPct}%</td>
       </tr>
     </tfoot>

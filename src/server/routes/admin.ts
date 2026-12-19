@@ -20,6 +20,7 @@ import {
   buildFinancialsOverview,
   buildReportsOverviewDashboard,
   isValidYearMonth,
+  resolveReportFinancialContribution,
 } from '@/lib/financial-reports';
 import {
   getUnreadAdminAlertsCount,
@@ -2974,6 +2975,7 @@ async function fetchActiveFinancialShipments() {
       created_at: true,
       shipment_type: true,
       service: true,
+      service_through: true,
       sender_name: true,
       sender_phone: true,
       sender_city: true,
@@ -3696,6 +3698,8 @@ router.get('/customers', async (req, res) => {
           weight: true,
           received_amount: true,
           profit: true,
+          profit_decision: true,
+          current_status: true,
           service: true,
           shipment_type: true,
           receiver_city: true,
@@ -3811,9 +3815,10 @@ router.get('/customers', async (req, res) => {
       const carrierCounts = new Map<string, number>();
 
       for (const s of filteredShipments) {
-        totalKgs += Number(s.weight) || 0;
-        totalRevenue += Number(s.received_amount) || 0;
-        totalProfit += Number(s.profit) || 0;
+        const contrib = resolveReportFinancialContribution(s);
+        totalKgs += contrib.weight;
+        totalRevenue += contrib.revenue;
+        totalProfit += contrib.profit;
 
         const c = extractCountryFromReceiverCity(s.receiver_city, s.shipment_type, s.destination);
         countryCounts.set(c, (countryCounts.get(c) || 0) + 1);
@@ -4362,11 +4367,12 @@ router.get('/customers/:id', async (req, res) => {
     >();
 
     const enrichedShipments = shipments.map((s) => {
-      const weight = Number(s.weight) || 0;
-      const revenue = Number(s.received_amount) || 0;
-      const paid = Number(s.paid_amount) || 0;
-      const misc = Number((s as any).miscellaneous_charges) || 0;
-      const profit = Number(s.profit) || 0;
+      const contrib = resolveReportFinancialContribution(s);
+      const weight = contrib.weight;
+      const revenue = contrib.revenue;
+      const paid = contrib.isZeroedCancelReturn ? 0 : Number(s.paid_amount) || 0;
+      const misc = contrib.isZeroedCancelReturn ? 0 : Number((s as any).miscellaneous_charges) || 0;
+      const profit = contrib.profit;
       const country = extractCountryFromReceiverCity(s.receiver_city, s.shipment_type, s.destination);
 
       totalKgs += weight;

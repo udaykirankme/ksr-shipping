@@ -31,6 +31,7 @@ import { reportsService } from "@/lib/reports-service";
 import {
   FinancialMonthDetailData,
   formatIndianFyLabel,
+  formatServiceThroughDisplayName,
   formatYearMonthMeta,
   getIndianFyStartYear,
   isValidYearMonth,
@@ -68,8 +69,10 @@ export function MonthDetailClient({ month }: MonthDetailClientProps) {
   } | null>(null);
 
   const [searchQuery, setSearchQuery] = useState("");
+  const [selectedVendor, setSelectedVendor] = useState<string | null>(null);
   const [sortField, setSortField] = useState<ShipmentSortField>("booked_date");
   const [sortOrder, setSortOrder] = useState<"asc" | "desc">("desc");
+  const shipmentsLedgerRef = useRef<HTMLDivElement | null>(null);
 
   const loadMonthDetail = useCallback(async () => {
     if (!validFormat) return;
@@ -87,15 +90,40 @@ export function MonthDetailClient({ month }: MonthDetailClientProps) {
   }, [month, validFormat]);
 
   useEffect(() => {
+    setSelectedVendor(null);
     loadMonthDetail();
   }, [loadMonthDetail]);
+
+  const handleSelectVendor = (vendorLabel: string) => {
+    const normalized = formatServiceThroughDisplayName(vendorLabel);
+    if (selectedVendor === normalized) {
+      setSelectedVendor(null);
+      return;
+    }
+    setSelectedVendor(normalized);
+    requestAnimationFrame(() => {
+      shipmentsLedgerRef.current?.scrollIntoView({
+        behavior: "smooth",
+        block: "start",
+      });
+    });
+  };
 
   const filteredShipments = useMemo(() => {
     const list = data?.shipments || [];
     const q = searchQuery.trim().toLowerCase();
 
+    const vendorFiltered = selectedVendor
+      ? list.filter(
+          (s) => formatServiceThroughDisplayName(s.service_through) === selectedVendor
+        )
+      : list;
+
     const filtered = q
-      ? list.filter((s) => {
+      ? vendorFiltered.filter((s) => {
+          const vendorDisplay = s.service_through
+            ? formatServiceThroughDisplayName(s.service_through).toLowerCase()
+            : "";
           return (
             s.tracking_id.toLowerCase().includes(q) ||
             (s.official_tracking_id &&
@@ -105,10 +133,12 @@ export function MonthDetailClient({ month }: MonthDetailClientProps) {
             s.receiver_city.toLowerCase().includes(q) ||
             s.country.toLowerCase().includes(q) ||
             s.service.toLowerCase().includes(q) ||
+            (s.service_through && s.service_through.toLowerCase().includes(q)) ||
+            vendorDisplay.includes(q) ||
             s.current_status.toLowerCase().includes(q)
           );
         })
-      : list;
+      : vendorFiltered;
 
     const dir = sortOrder === "asc" ? 1 : -1;
     return [...filtered].sort((a, b) => {
@@ -130,7 +160,7 @@ export function MonthDetailClient({ month }: MonthDetailClientProps) {
           );
       }
     });
-  }, [data, searchQuery, sortField, sortOrder]);
+  }, [data, searchQuery, selectedVendor, sortField, sortOrder]);
 
   const toggleSort = (field: ShipmentSortField) => {
     if (sortField === field) {
@@ -920,8 +950,226 @@ export function MonthDetailClient({ month }: MonthDetailClientProps) {
         </div>
       </div>
 
+      {/* By Service Through (Vendor) Breakdown */}
+      <div className="bg-white rounded-3xl p-5 sm:p-6 border border-gray-100 shadow-xs space-y-4">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-bold text-gray-900">
+              By Service Through
+            </h2>
+            <p className="text-xs text-gray-500 mt-0.5">
+              Vendor-wise shipment volume, cost, profit, and yield · Click a vendor to filter shipments
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {selectedVendor && (
+              <button
+                type="button"
+                onClick={() => setSelectedVendor(null)}
+                className="text-xs font-semibold text-orange-600 hover:text-orange-700 underline underline-offset-2 cursor-pointer whitespace-nowrap"
+              >
+                Clear filter
+              </button>
+            )}
+            <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-orange-50 text-orange-700 border border-orange-200/70 whitespace-nowrap shrink-0">
+              {data?.byServiceThrough?.length || 0}{" "}
+              {data?.byServiceThrough?.length === 1 ? "vendor" : "vendors"}
+            </span>
+          </div>
+        </div>
+
+        {!data?.byServiceThrough?.length ? (
+          <p className="text-sm text-gray-400 py-4">
+            No service through vendor data for this month.
+          </p>
+        ) : (
+          <>
+            {/* Desktop Table */}
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-gray-100 text-[11px] font-bold uppercase tracking-wider text-gray-400">
+                    <th className="py-2.5 pr-3">Vendor</th>
+                    <th className="py-2.5 px-2 text-right">Shipments</th>
+                    <th className="py-2.5 px-2 text-right">KGS</th>
+                    <th className="py-2.5 px-2 text-right">Revenue</th>
+                    <th className="py-2.5 px-2 text-right">Cost</th>
+                    <th className="py-2.5 px-2 text-right">Profit</th>
+                    <th className="py-2.5 px-2 text-right">Margin</th>
+                    <th className="py-2.5 pl-2 text-right">Profit/kg</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100">
+                  {data.byServiceThrough.map((row) => {
+                    const displayVendor = formatServiceThroughDisplayName(row.vendor);
+                    const isSelected = selectedVendor === displayVendor;
+                    return (
+                      <tr
+                        key={row.vendor}
+                        role="button"
+                        tabIndex={0}
+                        aria-pressed={isSelected}
+                        onClick={() => handleSelectVendor(displayVendor)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            handleSelectVendor(displayVendor);
+                          }
+                        }}
+                        className={`cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500/70 ${
+                          isSelected
+                            ? "bg-orange-50/90"
+                            : "hover:bg-orange-50/45"
+                        }`}
+                      >
+                        <td className="py-2.5 pr-3 font-bold text-gray-900">
+                          <span
+                            className={`inline-flex items-center gap-1.5 ${
+                              displayVendor === "Unspecified"
+                                ? "text-gray-500 italic font-semibold"
+                                : isSelected
+                                ? "text-orange-700"
+                                : "hover:text-orange-600"
+                            }`}
+                          >
+                            {displayVendor}
+                            {isSelected && (
+                              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-orange-500 text-white">
+                                Active
+                              </span>
+                            )}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-2 text-right tabular-nums text-gray-700">
+                          {row.shipments}
+                        </td>
+                        <td className="py-2.5 px-2 text-right tabular-nums text-gray-700">
+                          {formatKgs(row.totalKgs)}
+                        </td>
+                        <td className="py-2.5 px-2 text-right tabular-nums text-gray-900 font-medium">
+                          {formatCurrency(row.revenue)}
+                        </td>
+                        <td className="py-2.5 px-2 text-right tabular-nums text-gray-600">
+                          {formatCurrency(row.cost)}
+                        </td>
+                        <td
+                          className={`py-2.5 px-2 text-right tabular-nums font-semibold ${
+                            row.profit < 0 ? "text-red-600" : "text-emerald-600"
+                          }`}
+                        >
+                          {formatCurrency(row.profit)}
+                        </td>
+                        <td className="py-2.5 px-2 text-right tabular-nums text-gray-600">
+                          {row.marginPct}%
+                        </td>
+                        <td className="py-2.5 pl-2 text-right tabular-nums text-orange-700 font-medium">
+                          {row.profitPerKg !== null
+                            ? `${formatCurrency(row.profitPerKg)}/kg`
+                            : "—"}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Mobile Stacked Cards */}
+            <div className="md:hidden space-y-3">
+              {data.byServiceThrough.map((row) => {
+                const displayVendor = formatServiceThroughDisplayName(row.vendor);
+                const isSelected = selectedVendor === displayVendor;
+                return (
+                  <button
+                    key={row.vendor}
+                    type="button"
+                    aria-pressed={isSelected}
+                    onClick={() => handleSelectVendor(displayVendor)}
+                    className={`w-full text-left rounded-2xl border p-3.5 space-y-2.5 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500/70 ${
+                      isSelected
+                        ? "border-orange-400 bg-orange-50/75 ring-1 ring-orange-400/50"
+                        : "border-orange-100/80 bg-orange-50/20 hover:bg-orange-50/45"
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div
+                          className={`text-sm font-bold break-words flex flex-wrap items-center gap-1.5 ${
+                            displayVendor === "Unspecified"
+                              ? "text-gray-500 italic"
+                              : isSelected
+                              ? "text-orange-700"
+                              : "text-gray-900"
+                          }`}
+                        >
+                          <span>{displayVendor}</span>
+                          {isSelected && (
+                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-orange-500 text-white">
+                              Active
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-gray-500 mt-0.5 tabular-nums">
+                          {row.shipments}{" "}
+                          {row.shipments === 1 ? "shipment" : "shipments"} ·{" "}
+                          {formatKgs(row.totalKgs)}
+                        </div>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <div
+                          className={`text-sm font-bold tabular-nums ${
+                            row.profit < 0 ? "text-red-600" : "text-emerald-600"
+                          }`}
+                        >
+                          {formatCurrency(row.profit)}
+                        </div>
+                        <div className="text-[11px] font-medium text-gray-500 tabular-nums">
+                          {row.marginPct}% margin
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2 pt-2 border-t border-orange-100/70 text-xs">
+                      <div>
+                        <div className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">
+                          Revenue
+                        </div>
+                        <div className="font-semibold text-gray-900 tabular-nums mt-0.5">
+                          {formatCurrency(row.revenue)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">
+                          Cost
+                        </div>
+                        <div className="font-medium text-gray-700 tabular-nums mt-0.5">
+                          {formatCurrency(row.cost)}
+                        </div>
+                      </div>
+                      <div className="text-right">
+                        <div className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">
+                          Profit/kg
+                        </div>
+                        <div className="font-semibold text-orange-700 tabular-nums mt-0.5">
+                          {row.profitPerKg !== null
+                            ? `${formatCurrency(row.profitPerKg)}/kg`
+                            : "—"}
+                        </div>
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </>
+        )}
+      </div>
+
       {/* Month Shipments Table (Searchable & Sortable) */}
-      <div className="bg-white rounded-3xl border border-gray-100 shadow-sm overflow-hidden">
+      <div
+        ref={shipmentsLedgerRef}
+        className="bg-white rounded-3xl border border-gray-100 shadow-sm overflow-hidden scroll-mt-6"
+      >
         <div className="px-6 py-5 border-b border-gray-100 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <h2 className="text-lg font-bold text-gray-900">
@@ -952,6 +1200,25 @@ export function MonthDetailClient({ month }: MonthDetailClientProps) {
             )}
           </div>
         </div>
+
+        {selectedVendor && (
+          <div className="px-6 py-2.5 bg-orange-50/70 border-b border-orange-100 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs">
+              <span className="text-gray-600 font-medium">Filtered by:</span>
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white border border-orange-200 text-orange-800 font-semibold shadow-2xs">
+                Service Through: {selectedVendor}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSelectedVendor(null)}
+              className="inline-flex items-center gap-1 text-xs font-semibold text-orange-700 hover:text-orange-800 px-2.5 py-1 rounded-lg hover:bg-orange-100/70 transition-colors cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+              Clear
+            </button>
+          </div>
+        )}
 
         <div className="max-h-[580px] overflow-auto">
           <table className="w-full text-left border-collapse min-w-[1000px]">
@@ -1055,6 +1322,9 @@ export function MonthDetailClient({ month }: MonthDetailClientProps) {
                       </span>
                       <span className="block text-[11px] text-gray-400">
                         {s.shipment_type}
+                        {s.service_through
+                          ? ` · via ${formatServiceThroughDisplayName(s.service_through)}`
+                          : ""}
                       </span>
                     </td>
                     <td className="py-3.5 px-4 text-right text-gray-700 tabular-nums whitespace-nowrap">

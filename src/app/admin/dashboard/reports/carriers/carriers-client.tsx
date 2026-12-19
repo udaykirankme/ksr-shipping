@@ -18,21 +18,38 @@ import { Button } from "@/components/ui/button";
 import { PremiumSelect } from "@/components/ui/PremiumSelect";
 import { DATE_FILTER_OPTIONS } from "@/components/dashboard/date-filter";
 import { formatCurrency } from "@/lib/format";
+import { toBusinessDateInput } from "@/lib/datetime";
 import { reportsService } from "@/lib/reports-service";
-import { CarriersDestinationsReportData } from "@/lib/financial-reports";
+import {
+  CarriersDestinationsReportData,
+  formatIndianFyLabel,
+  formatServiceThroughDisplayName,
+  getIndianFyStartYear,
+} from "@/lib/financial-reports";
 import { formatKgs } from "@/components/reports/CustomerShared";
 import { exportCarriersReportExcel } from "@/lib/excel-export";
 
 const EXTENDED_DATE_OPTIONS = [
   ...DATE_FILTER_OPTIONS,
+  { value: "this-fy", label: "This Financial Year" },
+  { value: "last-fy", label: "Last Financial Year" },
   { value: "last-12-months", label: "Last 12 Months" },
 ];
 
+function getCurrentIndianFyYear(): string {
+  const todayIst = toBusinessDateInput(new Date());
+  const y = Number(todayIst.slice(0, 4));
+  const m = Number(todayIst.slice(5, 7));
+  return String(getIndianFyStartYear(y, m));
+}
+
 export function CarriersClient() {
+  const defaultFyYear = useMemo(() => getCurrentIndianFyYear(), []);
   const [dateFilter, setDateFilter] = useState("all-time");
-  const [selectedYear, setSelectedYear] = useState("all");
+  const [selectedYear, setSelectedYear] = useState<string>(() => getCurrentIndianFyYear());
   const [data, setData] = useState<CarriersDestinationsReportData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [selectedVendor, setSelectedVendor] = useState<string | null>(null);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -54,55 +71,65 @@ export function CarriersClient() {
   }, [dateFilter, selectedYear]);
 
   useEffect(() => {
+    setSelectedVendor(null);
     loadData();
   }, [loadData]);
 
   const yearOptions = useMemo(() => {
-    const years = data?.availableYears || [];
+    const years =
+      data?.availableYears && data.availableYears.length > 0
+        ? data.availableYears
+        : [Number(defaultFyYear)];
     return [
-      { value: "all", label: "All Years" },
-      ...years.map((y) => ({ value: String(y), label: String(y) })),
+      { value: "all", label: "All Financial Years" },
+      ...years.map((y) => ({
+        value: String(y),
+        label: formatIndianFyLabel(y),
+      })),
     ];
-  }, [data]);
+  }, [data, defaultFyYear]);
 
   const summary = data?.summary;
   const carriers = data?.carriers || [];
+  const byServiceThrough = data?.byServiceThrough || [];
   const shipmentTypeSplit = data?.shipmentTypeSplit || [];
   const countries = data?.countries || [];
   const cities = data?.cities || [];
   const routes = data?.routes || [];
 
-  const hasFilters = dateFilter !== "all-time" || selectedYear !== "all";
+  const hasFilters = dateFilter !== "all-time" || selectedYear !== defaultFyYear;
 
   return (
     <div className="space-y-6 animate-in fade-in slide-in-from-bottom-4 duration-500">
       {/* Header & Filters */}
-      <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
-        <div>
+      <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4">
+        <div className="min-w-0 flex-1">
           <h1 className="text-2xl font-bold text-gray-900 flex items-center gap-2">
-            <Globe2 className="w-6 h-6 text-orange-500" />
-            Carriers & Destinations
+            <Globe2 className="w-6 h-6 text-orange-500 shrink-0" />
+            <span>Carriers & Destinations</span>
           </h1>
           <p className="text-sm text-gray-500 mt-1">
             Carrier profitability, Domestic vs. International mix, destination countries, and top shipping routes (IST)
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
-          <div className="w-40">
+        <div className="grid grid-cols-2 sm:flex sm:flex-wrap lg:flex-nowrap items-center gap-2 w-full lg:w-auto lg:justify-end shrink-0">
+          <div className="w-full sm:w-40 shrink-0">
             <PremiumSelect
               compact
               value={dateFilter}
               onChange={setDateFilter}
               options={EXTENDED_DATE_OPTIONS}
+              buttonClassName="h-9 sm:h-10 bg-white text-xs sm:text-sm whitespace-nowrap"
             />
           </div>
-          <div className="w-32">
+          <div className="w-full sm:w-44 shrink-0">
             <PremiumSelect
               compact
               value={selectedYear}
               onChange={setSelectedYear}
               options={yearOptions}
+              buttonClassName="h-9 sm:h-10 bg-white text-xs sm:text-sm whitespace-nowrap"
             />
           </div>
           <Button
@@ -114,29 +141,29 @@ export function CarriersClient() {
               exportCarriersReportExcel(data);
               toast.success("Carriers & Destinations exported to Excel.");
             }}
-            className="bg-white rounded-xl shrink-0"
+            className="h-9 sm:h-10 px-3 sm:px-3.5 bg-white rounded-xl text-xs sm:text-sm whitespace-nowrap shrink-0 w-full sm:w-auto justify-center"
           >
-            <FileSpreadsheet className="w-4 h-4 mr-2 text-emerald-600" />
-            Export Excel
+            <FileSpreadsheet className="w-4 h-4 mr-1.5 text-emerald-600 shrink-0" />
+            <span>Export Excel</span>
           </Button>
           <Button
             type="button"
             variant="outline"
             onClick={loadData}
             disabled={loading}
-            className="bg-white rounded-xl shrink-0"
+            className="h-9 sm:h-10 px-3 sm:px-3.5 bg-white rounded-xl text-xs sm:text-sm whitespace-nowrap shrink-0 w-full sm:w-auto justify-center"
           >
-            <RefreshCw className={`w-4 h-4 mr-2 ${loading ? "animate-spin" : ""}`} />
-            Refresh
+            <RefreshCw className={`w-4 h-4 mr-1.5 shrink-0 ${loading ? "animate-spin" : ""}`} />
+            <span>Refresh</span>
           </Button>
           {hasFilters && (
             <button
               type="button"
               onClick={() => {
                 setDateFilter("all-time");
-                setSelectedYear("all");
+                setSelectedYear(defaultFyYear);
               }}
-              className="text-xs font-semibold text-orange-600 hover:text-orange-700 underline underline-offset-2 cursor-pointer ml-1"
+              className="col-span-2 sm:col-span-1 justify-self-start h-8 sm:h-10 px-2 text-xs font-semibold text-orange-600 hover:text-orange-700 underline underline-offset-2 cursor-pointer whitespace-nowrap shrink-0"
             >
               Reset
             </button>
@@ -420,6 +447,263 @@ export function CarriersClient() {
               )}
             </tbody>
           </table>
+        </div>
+      </div>
+
+      {/* By Service Through (Vendor) Performance */}
+      <div className="bg-white rounded-3xl border border-gray-100 shadow-sm overflow-hidden">
+        <div className="px-5 sm:px-6 py-5 border-b border-gray-100 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-bold text-gray-900">
+              By Service Through
+            </h2>
+            <p className="text-xs text-gray-500 mt-0.5">
+              Vendor-wise shipments, KGS volume, profit, margin %, and revenue share matching active period &amp; year filters
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {selectedVendor && (
+              <button
+                type="button"
+                onClick={() => setSelectedVendor(null)}
+                className="text-xs font-semibold text-orange-600 hover:text-orange-700 underline underline-offset-2 cursor-pointer whitespace-nowrap"
+              >
+                Clear ({selectedVendor})
+              </button>
+            )}
+            <span className="text-xs font-semibold text-orange-700 bg-orange-50 border border-orange-200/70 px-3 py-1 rounded-full whitespace-nowrap">
+              {byServiceThrough.length}{" "}
+              {byServiceThrough.length === 1 ? "vendor" : "vendors"}
+            </span>
+          </div>
+        </div>
+
+        {/* Desktop Table */}
+        <div className="hidden md:block overflow-x-auto">
+          <table className="w-full text-left border-collapse min-w-[920px]">
+            <thead className="bg-gray-50/90 border-b border-gray-100">
+              <tr className="text-[11px] font-bold uppercase tracking-wider text-gray-500">
+                <th className="py-3.5 px-5">Vendor</th>
+                <th className="py-3.5 px-4 text-right">Shipments</th>
+                <th className="py-3.5 px-4 text-right">Total KGS</th>
+                <th className="py-3.5 px-4 text-right">Avg KGS</th>
+                <th className="py-3.5 px-4 text-right">Revenue</th>
+                <th className="py-3.5 px-4 text-right">Cost</th>
+                <th className="py-3.5 px-4 text-right">Profit</th>
+                <th className="py-3.5 px-4 text-right">Margin %</th>
+                <th className="py-3.5 px-4 text-right">Profit / kg</th>
+                <th className="py-3.5 px-5 text-right">Rev Share</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-gray-100 text-sm">
+              {loading && !data ? (
+                [...Array(4)].map((_, i) => (
+                  <tr key={i} className="animate-pulse">
+                    <td colSpan={10} className="py-4 px-5">
+                      <div className="h-4 bg-gray-100 rounded w-full" />
+                    </td>
+                  </tr>
+                ))
+              ) : byServiceThrough.length === 0 ? (
+                <tr>
+                  <td colSpan={10} className="py-12 px-6 text-center text-gray-400">
+                    No service through vendor records found for the selected filter.
+                  </td>
+                </tr>
+              ) : (
+                byServiceThrough.map((row) => {
+                  const displayVendor = formatServiceThroughDisplayName(row.vendor);
+                  const isSelected = selectedVendor === displayVendor;
+                  return (
+                    <tr
+                      key={row.vendor}
+                      role="button"
+                      tabIndex={0}
+                      aria-pressed={isSelected}
+                      onClick={() =>
+                        setSelectedVendor((prev) =>
+                          prev === displayVendor ? null : displayVendor
+                        )
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setSelectedVendor((prev) =>
+                            prev === displayVendor ? null : displayVendor
+                          );
+                        }
+                      }}
+                      className={`cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500/70 ${
+                        isSelected ? "bg-orange-50/85" : "hover:bg-orange-50/35"
+                      }`}
+                    >
+                      <td className="py-3.5 px-5 font-bold text-gray-900">
+                        <span
+                          className={`inline-flex items-center gap-1.5 ${
+                            displayVendor === "Unspecified"
+                              ? "text-gray-500 italic font-semibold"
+                              : isSelected
+                              ? "text-orange-700"
+                              : ""
+                          }`}
+                        >
+                          {displayVendor}
+                          {isSelected && (
+                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-orange-500 text-white">
+                              Selected
+                            </span>
+                          )}
+                        </span>
+                      </td>
+                      <td className="py-3.5 px-4 text-right tabular-nums text-gray-800 font-medium">
+                        {row.shipments}
+                      </td>
+                      <td className="py-3.5 px-4 text-right tabular-nums text-gray-700">
+                        {formatKgs(row.totalKgs)}
+                      </td>
+                      <td className="py-3.5 px-4 text-right tabular-nums text-gray-600">
+                        {formatKgs(row.avgKgs)}
+                      </td>
+                      <td className="py-3.5 px-4 text-right tabular-nums font-medium text-gray-900">
+                        {formatCurrency(row.revenue)}
+                      </td>
+                      <td className="py-3.5 px-4 text-right tabular-nums text-gray-600">
+                        {formatCurrency(row.cost)}
+                      </td>
+                      <td
+                        className={`py-3.5 px-4 text-right tabular-nums font-semibold ${
+                          row.profit < 0 ? "text-red-600" : "text-emerald-600"
+                        }`}
+                      >
+                        {formatCurrency(row.profit)}
+                      </td>
+                      <td className="py-3.5 px-4 text-right tabular-nums font-semibold text-gray-800">
+                        {row.marginPct}%
+                      </td>
+                      <td className="py-3.5 px-4 text-right tabular-nums text-gray-700">
+                        {row.profitPerKg !== null
+                          ? `${formatCurrency(row.profitPerKg)}/kg`
+                          : "—"}
+                      </td>
+                      <td className="py-3.5 px-5 text-right tabular-nums text-xs font-semibold text-orange-600">
+                        {row.revSharePct}%
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        {/* Mobile Stacked Cards */}
+        <div className="md:hidden p-4 space-y-3">
+          {loading && !data ? (
+            [...Array(3)].map((_, i) => (
+              <div key={i} className="h-28 rounded-2xl bg-gray-50 animate-pulse" />
+            ))
+          ) : byServiceThrough.length === 0 ? (
+            <p className="text-sm text-gray-400 py-4 text-center">
+              No service through vendor records found for the selected filter.
+            </p>
+          ) : (
+            byServiceThrough.map((row) => {
+              const displayVendor = formatServiceThroughDisplayName(row.vendor);
+              const isSelected = selectedVendor === displayVendor;
+              return (
+                <button
+                  key={row.vendor}
+                  type="button"
+                  aria-pressed={isSelected}
+                  onClick={() =>
+                    setSelectedVendor((prev) =>
+                      prev === displayVendor ? null : displayVendor
+                    )
+                  }
+                  className={`w-full text-left rounded-2xl border p-3.5 space-y-2.5 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500/70 ${
+                    isSelected
+                      ? "border-orange-400 bg-orange-50/75 ring-1 ring-orange-400/50"
+                      : "border-orange-100/80 bg-orange-50/20 hover:bg-orange-50/45"
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div
+                        className={`text-sm font-bold break-words flex flex-wrap items-center gap-1.5 ${
+                          displayVendor === "Unspecified"
+                            ? "text-gray-500 italic"
+                            : isSelected
+                            ? "text-orange-700"
+                            : "text-gray-900"
+                        }`}
+                      >
+                        <span>{displayVendor}</span>
+                        {isSelected && (
+                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-orange-500 text-white">
+                            Selected
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-gray-500 mt-0.5 tabular-nums">
+                        {row.shipments}{" "}
+                        {row.shipments === 1 ? "shipment" : "shipments"} ·{" "}
+                        {formatKgs(row.totalKgs)} · Avg {formatKgs(row.avgKgs)}
+                      </div>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <div
+                        className={`text-sm font-bold tabular-nums ${
+                          row.profit < 0 ? "text-red-600" : "text-emerald-600"
+                        }`}
+                      >
+                        {formatCurrency(row.profit)}
+                      </div>
+                      <div className="text-[11px] font-medium text-gray-500 tabular-nums">
+                        {row.marginPct}% margin
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-orange-100/70 text-xs">
+                    <div>
+                      <div className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">
+                        Revenue
+                      </div>
+                      <div className="font-semibold text-gray-900 tabular-nums mt-0.5">
+                        {formatCurrency(row.revenue)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">
+                        Cost
+                      </div>
+                      <div className="font-medium text-gray-700 tabular-nums mt-0.5">
+                        {formatCurrency(row.cost)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">
+                        Profit / kg
+                      </div>
+                      <div className="font-semibold text-gray-800 tabular-nums mt-0.5">
+                        {row.profitPerKg !== null
+                          ? `${formatCurrency(row.profitPerKg)}/kg`
+                          : "—"}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">
+                        Rev Share
+                      </div>
+                      <div className="font-semibold text-orange-600 tabular-nums mt-0.5">
+                        {row.revSharePct}%
+                      </div>
+                    </div>
+                  </div>
+                </button>
+              );
+            })
+          )}
         </div>
       </div>
 

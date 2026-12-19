@@ -2,6 +2,8 @@ import { formatDate } from './format';
 import {
   CarriersDestinationsReportData,
   FinancialMonthDetailData,
+  formatProfitDecisionLabel,
+  formatServiceThroughDisplayName,
 } from './financial-reports';
 import type {
   CustomerListItem,
@@ -262,6 +264,7 @@ export function exportFinancialMonthExcel(detail: FinancialMonthDetailData): voi
         { header: 'Official AWB', key: 'official_tracking_id', type: 'string', width: 20 },
         { header: 'Type', key: 'shipment_type', type: 'string', width: 14 },
         { header: 'Carrier/Service', key: 'service', type: 'string', width: 18 },
+        { header: 'Service Through', key: 'service_through', type: 'string', width: 22 },
         { header: 'Sender', key: 'sender_name', type: 'string', width: 22 },
         { header: 'Sender Mobile', key: 'sender_phone', type: 'string', width: 16 },
         { header: 'Origin City', key: 'sender_city', type: 'string', width: 16 },
@@ -273,6 +276,7 @@ export function exportFinancialMonthExcel(detail: FinancialMonthDetailData): voi
         { header: 'Revenue (INR)', key: 'revenue', type: 'currency', width: 16 },
         { header: 'Cost (INR)', key: 'cost', type: 'currency', width: 16 },
         { header: 'Profit (INR)', key: 'profit', type: 'currency', width: 16 },
+        { header: 'Profit Decision', key: 'profit_decision', type: 'string', width: 18 },
         { header: 'Status', key: 'current_status', type: 'string', width: 18 },
       ],
       rows: detail.shipments.map((s) => ({
@@ -281,6 +285,9 @@ export function exportFinancialMonthExcel(detail: FinancialMonthDetailData): voi
         official_tracking_id: s.official_tracking_id || '—',
         shipment_type: s.shipment_type,
         service: s.service,
+        service_through: s.service_through
+          ? formatServiceThroughDisplayName(s.service_through)
+          : '—',
         sender_name: s.sender_name,
         sender_phone: s.sender_phone,
         sender_city: s.sender_city,
@@ -292,6 +299,7 @@ export function exportFinancialMonthExcel(detail: FinancialMonthDetailData): voi
         revenue: s.revenue,
         cost: s.cost,
         profit: s.profit,
+        profit_decision: formatProfitDecisionLabel(s.profit_decision),
         current_status: s.current_status,
       })),
     },
@@ -316,13 +324,44 @@ export function exportFinancialMonthExcel(detail: FinancialMonthDetailData): voi
         marginPct: c.marginPct,
       })),
     },
+    ...(detail.byServiceThrough && detail.byServiceThrough.length > 0
+      ? [
+          {
+            name: 'By Service Through',
+            columns: [
+              { header: 'Vendor', key: 'vendor', type: 'string' as const, width: 24 },
+              { header: 'Shipments', key: 'shipments', type: 'number' as const, width: 12 },
+              { header: 'Total KGS', key: 'totalKgs', type: 'kgs' as const, width: 14 },
+              { header: 'Revenue (INR)', key: 'revenue', type: 'currency' as const, width: 16 },
+              { header: 'Cost (INR)', key: 'cost', type: 'currency' as const, width: 16 },
+              { header: 'Profit (INR)', key: 'profit', type: 'currency' as const, width: 16 },
+              { header: 'Margin %', key: 'marginPct', type: 'percent' as const, width: 12 },
+              { header: 'Profit/kg (INR)', key: 'profitPerKg', type: 'currency' as const, width: 16 },
+            ],
+            rows: detail.byServiceThrough.map((v) => ({
+              vendor: formatServiceThroughDisplayName(v.vendor),
+              shipments: v.shipments,
+              totalKgs: v.totalKgs,
+              revenue: v.revenue,
+              cost: v.cost,
+              profit: v.profit,
+              marginPct: v.marginPct,
+              profitPerKg: v.profitPerKg ?? '—',
+            })),
+          },
+        ]
+      : []),
   ]);
 }
 
 export function exportCarriersReportExcel(
   report: CarriersDestinationsReportData
 ): void {
-  const label = `ksr_carriers_destinations_${report.selectedYear}_${report.dateFilter}`;
+  const yearSlug =
+    report.selectedYear !== 'all' && /^\d{4}$/.test(report.selectedYear)
+      ? `fy${report.selectedYear}-${String((Number(report.selectedYear) + 1) % 100).padStart(2, '0')}`
+      : report.selectedYear;
+  const label = `ksr_carriers_destinations_${yearSlug}_${report.dateFilter}`;
   downloadExcelWorkbook(label, [
     {
       name: 'Carriers',
@@ -341,6 +380,26 @@ export function exportCarriersReportExcel(
       rows: report.carriers.map((c) => ({
         ...c,
         profitPerKg: c.profitPerKg ?? 0,
+      })),
+    },
+    {
+      name: 'By Service Through',
+      columns: [
+        { header: 'Vendor', key: 'vendor', type: 'string', width: 26 },
+        { header: 'Shipments', key: 'shipments', type: 'number', width: 12 },
+        { header: 'Total KGS', key: 'totalKgs', type: 'kgs', width: 14 },
+        { header: 'Avg KGS', key: 'avgKgs', type: 'kgs', width: 13 },
+        { header: 'Revenue (INR)', key: 'revenue', type: 'currency', width: 16 },
+        { header: 'Cost (INR)', key: 'cost', type: 'currency', width: 16 },
+        { header: 'Profit (INR)', key: 'profit', type: 'currency', width: 16 },
+        { header: 'Margin %', key: 'marginPct', type: 'percent', width: 12 },
+        { header: 'Profit/kg (INR)', key: 'profitPerKg', type: 'currency', width: 15 },
+        { header: 'Rev Share %', key: 'revSharePct', type: 'percent', width: 13 },
+      ],
+      rows: (report.byServiceThrough || []).map((v) => ({
+        ...v,
+        vendor: formatServiceThroughDisplayName(v.vendor),
+        profitPerKg: v.profitPerKg ?? 0,
       })),
     },
     {

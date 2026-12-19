@@ -115,6 +115,8 @@ export function ShipmentListClient({
   };
 
   const [statusFilter, setStatusFilter] = useState(getInitialFilter);
+  const [startDateFilter, setStartDateFilter] = useState(() => searchParams.get('startDate') || '');
+  const [endDateFilter, setEndDateFilter] = useState(() => searchParams.get('endDate') || '');
   const [exportOpen, setExportOpen] = useState(false);
   const [navigatingId, setNavigatingId] = useState<string | null>(null);
   const exportRef = useRef<HTMLDivElement | null>(null);
@@ -181,6 +183,8 @@ export function ShipmentListClient({
 
   useEffect(() => {
     setStatusFilter(normalizeStatusToFilterValue(searchParams.get('stage'), searchParams.get('status')));
+    setStartDateFilter(searchParams.get('startDate') || '');
+    setEndDateFilter(searchParams.get('endDate') || '');
   }, [searchParams]);
 
   const buildFetchParams = useCallback((targetPage: number) => {
@@ -190,6 +194,8 @@ export function ShipmentListClient({
       isActive: true,
     };
     if (debouncedSearch) params.search = debouncedSearch;
+    if (startDateFilter) params.startDate = startDateFilter;
+    if (endDateFilter) params.endDate = endDateFilter;
     if (statusFilter) {
       if (statusFilter.startsWith('stage:')) {
         params.stage = statusFilter.replace('stage:', '');
@@ -198,7 +204,7 @@ export function ShipmentListClient({
       }
     }
     return params;
-  }, [debouncedSearch, statusFilter]);
+  }, [debouncedSearch, endDateFilter, startDateFilter, statusFilter]);
 
   useEffect(() => {
     setNavigatingId(null);
@@ -233,12 +239,12 @@ export function ShipmentListClient({
   useEffect(() => {
     if (prevInitialShipmentsRef.current === initialShipments) return;
     prevInitialShipmentsRef.current = initialShipments;
-    if (!debouncedSearch && !statusFilter && page === 1) {
+    if (!debouncedSearch && !statusFilter && !startDateFilter && !endDateFilter && page === 1) {
       setShipments(initialShipments);
       setTotal(initialTotal);
       setError(initialError);
     }
-  }, [initialShipments, initialTotal, initialError, debouncedSearch, statusFilter, page]);
+  }, [initialShipments, initialTotal, initialError, debouncedSearch, statusFilter, startDateFilter, endDateFilter, page]);
 
   useEffect(() => {
     const syncFreshList = (forceRefreshRouter = false) => {
@@ -410,6 +416,21 @@ const handleStatusFilterChange = (val: string) => {
         params.delete('stage');
       }
 
+      const query = params.toString();
+      const newUrl = query ? `/admin/dashboard/shipments?${query}` : '/admin/dashboard/shipments';
+      router.replace(newUrl);
+    }
+  };
+
+  const handleClearDateFilter = () => {
+    setStartDateFilter('');
+    setEndDateFilter('');
+    setPage(1);
+
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      params.delete('startDate');
+      params.delete('endDate');
       const query = params.toString();
       const newUrl = query ? `/admin/dashboard/shipments?${query}` : '/admin/dashboard/shipments';
       router.replace(newUrl);
@@ -758,32 +779,56 @@ const handleStatusFilterChange = (val: string) => {
       </div>
 
       {/* Filters */}
-      <div className="bg-white p-4 rounded-2xl border border-gray-100 shadow-sm flex flex-col sm:flex-row gap-4 shrink-0">
-        <div className="relative flex-1 group">
-          <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 w-5 h-5 group-focus-within:text-orange-500 transition-colors" />
-          <Input 
-            placeholder="Search tracking, names, phones, service..." 
-            className="pl-10"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && handleRefresh()}
-          />
+      <div className="bg-white p-4 rounded-2xl border border-gray-100 shadow-sm flex flex-col gap-3 shrink-0">
+        <div className="flex flex-col sm:flex-row gap-4">
+          <div className="relative flex-1 group">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 w-5 h-5 group-focus-within:text-orange-500 transition-colors" />
+            <Input 
+              placeholder="Search tracking, names, phones, service..." 
+              className="pl-10"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && handleRefresh()}
+            />
+          </div>
+          <div className="min-w-[200px]">
+            <PremiumSelect
+              value={statusFilter}
+              onChange={handleStatusFilterChange}
+              options={[
+                { label: 'All Statuses', value: '' },
+                { label: 'Shipment Created', value: 'stage:0' },
+                { label: 'Shipped', value: 'stage:1' },
+                { label: 'In Transit', value: 'stage:2' },
+                { label: 'Out for Delivery', value: 'stage:3' },
+                { label: 'Delivered', value: 'stage:4' },
+                { label: 'Non-delivered', value: 'Non-delivered' },
+              ]}
+            />
+          </div>
         </div>
-        <div className="min-w-[200px]">
-          <PremiumSelect
-            value={statusFilter}
-            onChange={handleStatusFilterChange}
-            options={[
-              { label: 'All Statuses', value: '' },
-              { label: 'Shipment Created', value: 'stage:0' },
-              { label: 'Shipped', value: 'stage:1' },
-              { label: 'In Transit', value: 'stage:2' },
-              { label: 'Out for Delivery', value: 'stage:3' },
-              { label: 'Delivered', value: 'stage:4' },
-              { label: 'Non-delivered', value: 'Non-delivered' },
-            ]}
-          />
-        </div>
+
+        {(startDateFilter || endDateFilter) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-gray-100 text-xs">
+            <div className="inline-flex items-center gap-2 text-orange-800 bg-orange-50 border border-orange-200/80 px-3 py-1.5 rounded-full font-medium">
+              <Calendar className="w-3.5 h-3.5 text-orange-600 shrink-0" />
+              <span>
+                Booked Date (IST):{" "}
+                <strong>
+                  {startDateFilter || "…"} – {endDateFilter || "…"}
+                </strong>
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={handleClearDateFilter}
+              className="inline-flex items-center gap-1 font-semibold text-orange-600 hover:text-orange-700 px-2 py-1 rounded-lg hover:bg-orange-50 transition-colors cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+              Clear date filter
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Bulk Actions */}

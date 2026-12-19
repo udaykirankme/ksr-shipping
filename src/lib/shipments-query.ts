@@ -1,6 +1,28 @@
 import { prisma } from '@/lib/db';
 import type { Prisma } from '@prisma/client';
 import { resolveTrackingMilestoneStage } from '@/lib/courier/stage-resolver';
+import { parseBusinessDateTime } from '@/lib/datetime';
+
+const DATE_ONLY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+function parseIstFilterBoundary(value: string, edge: 'start' | 'end'): Date | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  try {
+    if (DATE_ONLY_PATTERN.test(trimmed)) {
+      if (edge === 'start') {
+        const start = parseBusinessDateTime(`${trimmed}T00:00:00`);
+        return Number.isNaN(start.getTime()) ? null : start;
+      }
+      const endSec = parseBusinessDateTime(`${trimmed}T23:59:59`);
+      return Number.isNaN(endSec.getTime()) ? null : new Date(endSec.getTime() + 999);
+    }
+    const parsed = parseBusinessDateTime(trimmed);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  } catch {
+    return null;
+  }
+}
 
 export const SHIPMENT_LIST_SELECT = {
   id: true,
@@ -58,11 +80,15 @@ function buildBaseShipmentListWhere(filters: ShipmentListFilters): Prisma.Shipme
     where.courier = filters.courier;
   }
 
-  if (filters.startDate && filters.endDate) {
-    where.booked_date = {
-      gte: new Date(filters.startDate),
-      lte: new Date(filters.endDate),
-    };
+  if (filters.startDate || filters.endDate) {
+    const startBound = filters.startDate ? parseIstFilterBoundary(filters.startDate, 'start') : null;
+    const endBound = filters.endDate ? parseIstFilterBoundary(filters.endDate, 'end') : null;
+    if (startBound || endBound) {
+      where.booked_date = {
+        ...(startBound ? { gte: startBound } : {}),
+        ...(endBound ? { lte: endBound } : {}),
+      };
+    }
   } else if (filters.olderThan31Days) {
     const thirtyOneDaysAgo = new Date();
     thirtyOneDaysAgo.setDate(thirtyOneDaysAgo.getDate() - 31);

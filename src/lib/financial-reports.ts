@@ -1,4 +1,5 @@
 import { parseBusinessDateTime, toBusinessDateInput } from './datetime';
+import { isCancelledOrReturnedStatus } from './courier/normalization';
 import {
   CUSTOMER_TAG_THRESHOLDS,
   extractCountryFromReceiverCity,
@@ -14,6 +15,7 @@ export interface FinancialShipmentRow {
   created_at?: Date | string;
   shipment_type: string;
   service: string | null;
+  service_through?: string | null;
   sender_name: string | null;
   sender_phone: string | null;
   sender_city: string | null;
@@ -97,6 +99,44 @@ export interface CarrierBreakdownRow extends CoreFinancialMetrics {
   sharePct: number;
 }
 
+export interface ServiceThroughBreakdownRow extends CoreFinancialMetrics {
+  vendor: string;
+}
+
+const KNOWN_SERVICE_THROUGH_NAMES: Record<string, string> = {
+  'flytex-logistics-private-limited': 'FLYTEX LOGISTICS PRIVATE LIMITED',
+  'ksr-own': 'KSR(own)',
+  'firstwin': 'FIRSTWIN',
+  'world-first': 'WORLD FIRST',
+  'self': 'SELF',
+  'courierwala-express': 'COURIERWALA EXPRESS',
+  'vamshi-intl-courier-services': 'VAMSHI INTL COURIER SERVICES',
+  'tirupati-courier': 'TIRUPATI COURIER',
+  'icl': 'ICL',
+  'united-express': 'UNITED EXPRESS',
+  'own': 'OWN',
+};
+
+export function formatServiceThroughDisplayName(
+  raw: string | null | undefined
+): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return 'Unspecified';
+  if (trimmed.toLowerCase() === 'unspecified') return 'Unspecified';
+
+  const normalizedSlug = trimmed.toLowerCase().replace(/\s+/g, '-');
+  if (KNOWN_SERVICE_THROUGH_NAMES[normalizedSlug]) {
+    return KNOWN_SERVICE_THROUGH_NAMES[normalizedSlug];
+  }
+
+  // Convert lowercase kebab-case or plain lowercase slug tokens to readable uppercase display names
+  if (/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(trimmed)) {
+    return trimmed.replace(/-/g, ' ').toUpperCase();
+  }
+
+  return trimmed;
+}
+
 export interface ShipmentTypeBreakdownRow extends CoreFinancialMetrics {
   shipmentType: string;
   shipmentSharePct: number;
@@ -137,6 +177,7 @@ export interface FinancialMonthShipmentItem {
   booked_date: string;
   shipment_type: string;
   service: string;
+  service_through: string | null;
   sender_name: string;
   sender_phone: string;
   sender_city: string;
@@ -166,6 +207,7 @@ export interface FinancialMonthDetailData {
   yoy: FinancialYoyComparison;
   dailySeries: DailyFinancialPoint[];
   byCarrier: CarrierBreakdownRow[];
+  byServiceThrough: ServiceThroughBreakdownRow[];
   byShipmentType: ShipmentTypeBreakdownRow[];
   topCustomers: TopCustomerProfitRow[];
   byCountry: CountryBreakdownRow[];
@@ -346,11 +388,60 @@ function createAccumulator(): MutableAccumulator {
   };
 }
 
+export function isZeroProfitCancelledOrReturned(s: {
+  current_status?: string | null;
+  profit_decision?: string | null;
+}): boolean {
+  return isCancelledOrReturnedStatus(s.current_status) && s.profit_decision === 'zero';
+}
+
+export function resolveReportFinancialContribution(s: {
+  current_status?: string | null;
+  profit_decision?: string | null;
+  weight?: number | null;
+  received_amount?: number | null;
+  profit?: number | null;
+}): {
+  isZeroedCancelReturn: boolean;
+  weight: number;
+  revenue: number;
+  profit: number;
+} {
+  if (isZeroProfitCancelledOrReturned(s)) {
+    return {
+      isZeroedCancelReturn: true,
+      weight: 0,
+      revenue: 0,
+      profit: 0,
+    };
+  }
+  return {
+    isZeroedCancelReturn: false,
+    weight: Number(s.weight) || 0,
+    revenue: Number(s.received_amount) || 0,
+    profit: Number(s.profit) || 0,
+  };
+}
+
+export function formatProfitDecisionLabel(decision: string | null | undefined): string {
+  switch (decision) {
+    case 'pending':
+      return 'Pending Review';
+    case 'zero':
+      return '₹0 (Confirmed)';
+    case 'keep':
+      return 'Kept';
+    default:
+      return '—';
+  }
+}
+
 function addShipmentToAccumulator(acc: MutableAccumulator, s: FinancialShipmentRow) {
+  const contrib = resolveReportFinancialContribution(s);
   acc.shipments += 1;
-  acc.totalKgs += Number(s.weight) || 0;
-  acc.revenue += Number(s.received_amount) || 0;
-  acc.profit += Number(s.profit) || 0;
+  acc.totalKgs += contrib.weight;
+  acc.revenue += contrib.revenue;
+  acc.profit += contrib.profit;
   if (s.profit_decision === 'pending') {
     acc.pendingProfitCount += 1;
   }
@@ -568,6 +659,13 @@ export function buildFinancialMonthDetail(
 
   const dailyMap = new Map<string, MutableAccumulator>();
   const carrierMap = new Map<string, MutableAccumulator>();
+  const serviceThroughMap = new Map<
+    string,
+    {
+      acc: MutableAccumulator;
+      variants: Map<string, number>;
+    }
+  >();
   const typeMap = new Map<string, MutableAccumulator>();
   const customerMap = new Map<
     string,
@@ -631,6 +729,21 @@ export function buildFinancialMonthDetail(
     addShipmentToAccumulator(carrierAcc, s);
     carrierMap.set(serviceKey, carrierAcc);
 
+    // Service Through (Vendor) bucket (case-insensitive grouping on clean display name)
+    const vendorDisplay = formatServiceThroughDisplayName(s.service_through);
+    const vendorKey =
+      vendorDisplay === 'Unspecified' ? '__unspecified__' : vendorDisplay.toLowerCase();
+    const vendorEntry = serviceThroughMap.get(vendorKey) || {
+      acc: createAccumulator(),
+      variants: new Map<string, number>(),
+    };
+    addShipmentToAccumulator(vendorEntry.acc, s);
+    vendorEntry.variants.set(
+      vendorDisplay,
+      (vendorEntry.variants.get(vendorDisplay) || 0) + 1
+    );
+    serviceThroughMap.set(vendorKey, vendorEntry);
+
     // Domestic vs International vs Packing
     const typeKey = (s.shipment_type || 'Domestic').trim();
     const typeAcc = typeMap.get(typeKey) || createAccumulator();
@@ -640,10 +753,11 @@ export function buildFinancialMonthDetail(
     // Top Customers by Profit
     const normPhone = normalizeCustomerMobile(s.sender_phone) || (s.sender_phone || '').trim();
     const custKey = s.customer_id || (normPhone ? `phone:${normPhone}` : `name:${(s.sender_name || 'Walk-in').trim().toLowerCase()}`);
-    const weight = Number(s.weight) || 0;
-    const revenue = Number(s.received_amount) || 0;
-    const profit = Number(s.profit) || 0;
-    const cost = round2(revenue - profit);
+    const contrib = resolveReportFinancialContribution(s);
+    const weight = contrib.weight;
+    const revenue = contrib.revenue;
+    const profit = contrib.profit;
+    const cost = contrib.isZeroedCancelReturn ? 0 : round2(revenue - profit);
 
     const existingCust = customerMap.get(custKey);
     if (existingCust) {
@@ -712,6 +826,7 @@ export function buildFinancialMonthDetail(
         s.booked_date instanceof Date ? s.booked_date.toISOString() : String(s.booked_date),
       shipment_type: typeKey,
       service: s.service || '—',
+      service_through: vendorDisplay === 'Unspecified' ? null : vendorDisplay,
       sender_name: s.sender_name || '—',
       sender_phone: (s.sender_phone || '').trim() || '—',
       sender_city: s.sender_city || '—',
@@ -721,7 +836,7 @@ export function buildFinancialMonthDetail(
       receiver_city: s.receiver_city || '—',
       destination: s.destination || '—',
       country,
-      weight: round2(weight),
+      weight: round2(Number(s.weight) || 0),
       revenue: round2(revenue),
       cost,
       profit: round2(profit),
@@ -764,6 +879,25 @@ export function buildFinancialMonthDetail(
         service,
         ...m,
         sharePct: metrics.revenue > 0 ? round1((m.revenue / metrics.revenue) * 100) : 0,
+      };
+    })
+    .sort((a, b) => b.profit - a.profit || b.shipments - a.shipments);
+
+  const byServiceThrough: ServiceThroughBreakdownRow[] = Array.from(
+    serviceThroughMap.values()
+  )
+    .map(({ acc, variants }) => {
+      let vendor = 'Unspecified';
+      let bestCount = -1;
+      for (const [label, count] of variants.entries()) {
+        if (count > bestCount) {
+          bestCount = count;
+          vendor = label;
+        }
+      }
+      return {
+        vendor,
+        ...finalizeMetrics(acc),
       };
     })
     .sort((a, b) => b.profit - a.profit || b.shipments - a.shipments);
@@ -824,6 +958,7 @@ export function buildFinancialMonthDetail(
     yoy,
     dailySeries,
     byCarrier,
+    byServiceThrough,
     byShipmentType,
     topCustomers,
     byCountry,
@@ -852,6 +987,7 @@ export function resolveIstDateBounds(
     year?: string;
     startDate?: string;
     endDate?: string;
+    useFinancialYear?: boolean;
   },
   now: Date = new Date()
 ): IstDateBounds | undefined {
@@ -859,7 +995,14 @@ export function resolveIstDateBounds(
   const [yStr, mStr, dStr] = todayIst.split('-');
   const currentYear = Number(yStr);
   const currentMonth = Number(mStr);
-  const yearParam = params.year && /^\d{4}$/.test(params.year) ? Number(params.year) : null;
+  const yearMatch =
+    params.year && params.year !== 'all'
+      ? params.year.trim().match(/^(?:fy[\s-]*)?(\d{4})/i)
+      : null;
+  const yearParam = yearMatch ? Number(yearMatch[1]) : null;
+  const isFyMode =
+    Boolean(params.useFinancialYear) ||
+    Boolean(params.year && /^fy[\s-]*\d{4}/i.test(params.year.trim()));
   const df = params.dateFilter || 'all-time';
 
   let range: IstDateBounds | undefined;
@@ -904,6 +1047,18 @@ export function resolveIstDateBounds(
   } else if (df === 'last-12-months') {
     const startMonth = shiftYearMonth(`${yStr}-${mStr}`, -11);
     range = { gte: parseBusinessDateTime(`${startMonth}-01T00:00:00`) };
+  } else if (df === 'this-fy') {
+    const fyStartYear = getIndianFyStartYear(currentYear, currentMonth);
+    range = {
+      gte: parseBusinessDateTime(`${fyStartYear}-04-01T00:00:00`),
+      lt: parseBusinessDateTime(`${fyStartYear + 1}-04-01T00:00:00`),
+    };
+  } else if (df === 'last-fy') {
+    const fyStartYear = getIndianFyStartYear(currentYear, currentMonth) - 1;
+    range = {
+      gte: parseBusinessDateTime(`${fyStartYear}-04-01T00:00:00`),
+      lt: parseBusinessDateTime(`${fyStartYear + 1}-04-01T00:00:00`),
+    };
   } else if (df === 'custom' && (params.startDate || params.endDate)) {
     range = {};
     if (params.startDate) {
@@ -915,8 +1070,12 @@ export function resolveIstDateBounds(
   }
 
   if (yearParam !== null) {
-    const yearStart = parseBusinessDateTime(`${yearParam}-01-01T00:00:00`);
-    const yearEnd = parseBusinessDateTime(`${yearParam + 1}-01-01T00:00:00`);
+    const yearStart = isFyMode
+      ? parseBusinessDateTime(`${yearParam}-04-01T00:00:00`)
+      : parseBusinessDateTime(`${yearParam}-01-01T00:00:00`);
+    const yearEnd = isFyMode
+      ? parseBusinessDateTime(`${yearParam + 1}-04-01T00:00:00`)
+      : parseBusinessDateTime(`${yearParam + 1}-01-01T00:00:00`);
     if (!range) {
       return { gte: yearStart, lt: yearEnd };
     }
@@ -1162,12 +1321,13 @@ export function buildReportsOverviewDashboard(
   for (const s of periodRows) {
     addShipmentToAccumulator(periodAcc, s);
 
-    const weight = Number(s.weight) || 0;
-    const revenue = Number(s.received_amount) || 0;
-    const profit = Number(s.profit) || 0;
+    const contrib = resolveReportFinancialContribution(s);
+    const weight = contrib.weight;
+    const revenue = contrib.revenue;
+    const profit = contrib.profit;
 
     if (profit < 0) negativeProfitShipments += 1;
-    else if (profit === 0) zeroProfitShipments += 1;
+    else if (!contrib.isZeroedCancelReturn && profit === 0) zeroProfitShipments += 1;
 
     const normPhone = normalizeCustomerMobile(s.sender_phone) || (s.sender_phone || '').trim();
     const senderKey =
@@ -1409,6 +1569,12 @@ export interface CarrierPerformanceRow extends CoreFinancialMetrics {
   revenueSharePct: number;
 }
 
+export interface CarrierServiceThroughRow extends CoreFinancialMetrics {
+  vendor: string;
+  avgKgs: number;
+  revSharePct: number;
+}
+
 export interface CarrierTypeSplitRow extends CoreFinancialMetrics {
   shipmentType: string;
   avgKgsPerShipment: number;
@@ -1446,6 +1612,7 @@ export interface CarriersDestinationsReportData {
     routeCount: number;
   };
   carriers: CarrierPerformanceRow[];
+  byServiceThrough: CarrierServiceThroughRow[];
   shipmentTypeSplit: CarrierTypeSplitRow[];
   countries: CountryPerformanceRow[];
   cities: DestinationBreakdownRow[];
@@ -1462,23 +1629,32 @@ export function buildCarriersAndDestinationsReport(
   } = {},
   now: Date = new Date()
 ): CarriersDestinationsReportData {
-  const yearSet = new Set<number>();
-  const currentIstYear = Number(toBusinessDateInput(now).slice(0, 4));
+  const fyStartYearSet = new Set<number>();
+  const todayIst = toBusinessDateInput(now);
+  const currentIstYear = Number(todayIst.slice(0, 4));
+  const currentIstMonth = Number(todayIst.slice(5, 7));
+  const currentFyStartYear = getIndianFyStartYear(currentIstYear, currentIstMonth);
 
   for (const s of rows) {
-    const y = Number(toBusinessDateInput(s.booked_date).slice(0, 4));
-    if (y >= 2000) yearSet.add(y);
+    const ymd = toBusinessDateInput(s.booked_date);
+    const y = Number(ymd.slice(0, 4));
+    const m = Number(ymd.slice(5, 7));
+    if (y >= 2000 && m >= 1 && m <= 12) {
+      fyStartYearSet.add(getIndianFyStartYear(y, m));
+    }
   }
-  const availableYears = Array.from(yearSet).sort((a, b) => b - a);
-  if (!availableYears.includes(currentIstYear)) {
-    availableYears.unshift(currentIstYear);
+  const availableYears = Array.from(fyStartYearSet).sort((a, b) => b - a);
+  if (!availableYears.includes(currentFyStartYear)) {
+    availableYears.unshift(currentFyStartYear);
+    availableYears.sort((a, b) => b - a);
   }
 
   const dateFilter = params.dateFilter || 'all-time';
-  const selectedYear =
-    params.year && params.year !== 'all' && /^\d{4}$/.test(params.year)
-      ? params.year
-      : 'all';
+  const normalizedYearMatch =
+    params.year && params.year !== 'all'
+      ? params.year.trim().match(/^(?:fy[\s-]*)?(\d{4})/i)
+      : null;
+  const selectedYear = normalizedYearMatch ? normalizedYearMatch[1] : 'all';
 
   const bounds = resolveIstDateBounds(
     {
@@ -1486,6 +1662,7 @@ export function buildCarriersAndDestinationsReport(
       year: selectedYear,
       startDate: params.startDate,
       endDate: params.endDate,
+      useFinancialYear: true,
     },
     now
   );
@@ -1494,6 +1671,10 @@ export function buildCarriersAndDestinationsReport(
 
   const summaryAcc = createAccumulator();
   const carrierMap = new Map<string, MutableAccumulator>();
+  const serviceThroughMap = new Map<
+    string,
+    { acc: MutableAccumulator; variants: Map<string, number> }
+  >();
   const typeMap = new Map<string, MutableAccumulator>();
   const countryMap = new Map<string, MutableAccumulator>();
   const cityMap = new Map<
@@ -1521,6 +1702,20 @@ export function buildCarriersAndDestinationsReport(
     addShipmentToAccumulator(cAcc, s);
     carrierMap.set(serviceKey, cAcc);
 
+    const vendorDisplay = formatServiceThroughDisplayName(s.service_through);
+    const vendorKey =
+      vendorDisplay === 'Unspecified' ? '__unspecified__' : vendorDisplay.toLowerCase();
+    const vendorEntry = serviceThroughMap.get(vendorKey) || {
+      acc: createAccumulator(),
+      variants: new Map<string, number>(),
+    };
+    addShipmentToAccumulator(vendorEntry.acc, s);
+    vendorEntry.variants.set(
+      vendorDisplay,
+      (vendorEntry.variants.get(vendorDisplay) || 0) + 1
+    );
+    serviceThroughMap.set(vendorKey, vendorEntry);
+
     const typeKey = (s.shipment_type || 'Domestic').trim();
     const tAcc = typeMap.get(typeKey) || createAccumulator();
     addShipmentToAccumulator(tAcc, s);
@@ -1535,9 +1730,10 @@ export function buildCarriersAndDestinationsReport(
     addShipmentToAccumulator(coAcc, s);
     countryMap.set(country, coAcc);
 
-    const weight = Number(s.weight) || 0;
-    const revenue = Number(s.received_amount) || 0;
-    const profit = Number(s.profit) || 0;
+    const contrib = resolveReportFinancialContribution(s);
+    const weight = contrib.weight;
+    const revenue = contrib.revenue;
+    const profit = contrib.profit;
 
     const destLabel = (
       s.receiver_city ||
@@ -1597,6 +1793,29 @@ export function buildCarriersAndDestinationsReport(
       };
     })
     .sort((a, b) => b.profit - a.profit || b.totalKgs - a.totalKgs);
+
+  const byServiceThrough: CarrierServiceThroughRow[] = Array.from(
+    serviceThroughMap.values()
+  )
+    .map(({ acc, variants }) => {
+      let vendor = 'Unspecified';
+      let bestCount = -1;
+      for (const [label, count] of variants.entries()) {
+        if (count > bestCount) {
+          bestCount = count;
+          vendor = label;
+        }
+      }
+      const m = finalizeMetrics(acc);
+      return {
+        vendor,
+        ...m,
+        avgKgs: m.shipments > 0 ? round2(m.totalKgs / m.shipments) : 0,
+        revSharePct:
+          baseSummary.revenue > 0 ? round1((m.revenue / baseSummary.revenue) * 100) : 0,
+      };
+    })
+    .sort((a, b) => b.profit - a.profit || b.shipments - a.shipments);
 
   const shipmentTypeSplit: CarrierTypeSplitRow[] = Array.from(typeMap.entries())
     .map(([shipmentType, acc]) => {
@@ -1676,6 +1895,7 @@ export function buildCarriersAndDestinationsReport(
       routeCount: routes.length,
     },
     carriers,
+    byServiceThrough,
     shipmentTypeSplit,
     countries,
     cities,
@@ -1849,8 +2069,14 @@ export function buildDataQualityDiagnostics(
     }
 
     const weightNum = s.weight !== null && s.weight !== undefined ? Number(s.weight) : null;
-    const revenueNum = Number(s.received_amount) || 0;
-    const profitNum = s.profit !== null && s.profit !== undefined ? Number(s.profit) : null;
+    const contrib = resolveReportFinancialContribution(s);
+    const revenueNum = contrib.revenue;
+    const profitNum =
+      contrib.isZeroedCancelReturn
+        ? 0
+        : s.profit !== null && s.profit !== undefined
+          ? Number(s.profit)
+          : null;
     const bookedIso = Number.isNaN(bd.getTime()) ? String(s.booked_date) : bd.toISOString();
 
     if (s.customer_id) {
@@ -1930,7 +2156,13 @@ export function buildDataQualityDiagnostics(
       });
     }
 
-    if (s.shipment_type !== 'Packing' && weightNum !== null && weightNum > 0 && profitNum !== null) {
+    if (
+      !contrib.isZeroedCancelReturn &&
+      s.shipment_type !== 'Packing' &&
+      weightNum !== null &&
+      weightNum > 0 &&
+      profitNum !== null
+    ) {
       profitPerKgCandidates.push({
         row: s,
         weight: round2(weightNum),

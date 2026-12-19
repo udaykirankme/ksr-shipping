@@ -20,6 +20,7 @@ import { DATE_FILTER_OPTIONS } from "@/components/dashboard/date-filter";
 import { reportsService } from "@/lib/reports-service";
 import {
   DataQualityDiagnosticsData,
+  formatIndianFyLabel,
   ReportsOverviewData,
 } from "@/lib/financial-reports";
 import {
@@ -134,8 +135,11 @@ export function ExportsClient() {
 
   const yearSelectOptions = useMemo(
     () => [
-      { value: "all", label: "All Years" },
-      ...availableYears.map((y) => ({ value: String(y), label: String(y) })),
+      { value: "all", label: "All Financial Years" },
+      ...availableYears.map((y) => ({
+        value: String(y),
+        label: formatIndianFyLabel(y),
+      })),
     ],
     [availableYears]
   );

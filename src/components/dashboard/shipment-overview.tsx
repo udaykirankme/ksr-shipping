@@ -6,15 +6,35 @@ import { FilePlus2, Box, Truck, MapPin, CheckCircle, ArrowRight } from "lucide-r
 interface ShipmentOverviewProps {
   stageCounts?: Record<number, number>;
   statusCounts?: Record<string, number>;
+  cancelledReturnedCount?: number;
+  monthStartDate?: string;
+  monthEndDate?: string;
+  monthLabel?: string;
 }
 
-export function ShipmentOverview({ stageCounts = {}, statusCounts = {} }: ShipmentOverviewProps) {
+export function ShipmentOverview({
+  stageCounts = {},
+  statusCounts = {},
+  cancelledReturnedCount = 0,
+  monthStartDate,
+  monthEndDate,
+  monthLabel,
+}: ShipmentOverviewProps) {
   // Exactly 5 main shipment stages matching the public tracking progress tracker milestone logic:
   // Stage 0: Shipment Created
   // Stage 1: Shipped
   // Stage 2: In Transit
   // Stage 3: Out for Delivery
   // Stage 4: Delivered
+  const buildStageHref = (stage: number) => {
+    const params = new URLSearchParams({ stage: String(stage) });
+    if (monthStartDate && monthEndDate) {
+      params.set("startDate", monthStartDate);
+      params.set("endDate", monthEndDate);
+    }
+    return `/admin/dashboard/shipments?${params.toString()}`;
+  };
+
   const data = [
     {
       stage: 0,
@@ -24,7 +44,7 @@ export function ShipmentOverview({ stageCounts = {}, statusCounts = {} }: Shipme
       icon: FilePlus2,
       color: "text-blue-500",
       bg: "bg-blue-100",
-      href: "/admin/dashboard/shipments?stage=0",
+      href: buildStageHref(0),
     },
     {
       stage: 1,
@@ -34,7 +54,7 @@ export function ShipmentOverview({ stageCounts = {}, statusCounts = {} }: Shipme
       icon: Box,
       color: "text-amber-500",
       bg: "bg-amber-100",
-      href: "/admin/dashboard/shipments?stage=1",
+      href: buildStageHref(1),
     },
     {
       stage: 2,
@@ -44,7 +64,7 @@ export function ShipmentOverview({ stageCounts = {}, statusCounts = {} }: Shipme
       icon: Truck,
       color: "text-orange-500",
       bg: "bg-orange-100",
-      href: "/admin/dashboard/shipments?stage=2",
+      href: buildStageHref(2),
     },
     {
       stage: 3,
@@ -54,7 +74,7 @@ export function ShipmentOverview({ stageCounts = {}, statusCounts = {} }: Shipme
       icon: MapPin,
       color: "text-indigo-500",
       bg: "bg-indigo-100",
-      href: "/admin/dashboard/shipments?stage=3",
+      href: buildStageHref(3),
     },
     {
       stage: 4,
@@ -64,15 +84,41 @@ export function ShipmentOverview({ stageCounts = {}, statusCounts = {} }: Shipme
       icon: CheckCircle,
       color: "text-emerald-500",
       bg: "bg-emerald-100",
-      href: "/admin/dashboard/shipments?stage=4",
+      href: buildStageHref(4),
     },
   ];
+
+  const cancelledReturnedHref = (() => {
+    if (monthStartDate && monthEndDate) {
+      const params = new URLSearchParams({
+        startDate: monthStartDate,
+        endDate: monthEndDate,
+      });
+      return `/admin/dashboard/shipments?${params.toString()}`;
+    }
+    return "/admin/dashboard/shipments";
+  })();
 
   return (
     <Card className="h-full overflow-hidden border border-orange-100/50 shadow-[0_4px_20px_rgba(255,106,0,0.05)] hover:shadow-[0_4px_25px_rgba(255,106,0,0.15)] transition-all duration-300 bg-white">
       <CardHeader className="pb-6 border-b border-gray-100/50">
-        <CardTitle className="text-lg">Shipment Status Overview</CardTitle>
-        <p className="text-sm text-gray-500 mt-1">Active shipments by milestone stage</p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <CardTitle className="text-lg">Shipment Status Overview</CardTitle>
+            <p className="text-sm text-gray-500 mt-1">
+              This month&apos;s shipments by milestone stage{monthLabel ? ` (${monthLabel} IST)` : ""}
+            </p>
+          </div>
+          {cancelledReturnedCount > 0 && (
+            <Link
+              href={cancelledReturnedHref}
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 transition-colors whitespace-nowrap"
+            >
+              <span>{cancelledReturnedCount} Cancelled / Returned</span>
+              <ArrowRight className="w-3 h-3" />
+            </Link>
+          )}
+        </div>
       </CardHeader>
       <CardContent className="p-0">
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 divide-y sm:divide-y-0 divide-x divide-gray-100">

@@ -20,6 +20,7 @@ export default async function DashboardPage() {
     stats = {
       createdShipments: 0,
       deliveredShipments: 0,
+      cancelledReturnedCount: 0,
       monthlyRevenue: 0,
       monthlyProfit: 0,
       monthlyWeight: 0,
@@ -27,6 +28,9 @@ export default async function DashboardPage() {
       recentShipments: [],
       statusCounts: {},
       stageCounts: { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0 },
+      monthStartDate: "",
+      monthEndDate: "",
+      monthLabel: "",
     };
   }
 
@@ -74,7 +78,14 @@ export default async function DashboardPage() {
       </div>
 
       <div className="w-full">
-        <ShipmentOverview stageCounts={stats.stageCounts} statusCounts={stats.statusCounts} />
+        <ShipmentOverview
+          stageCounts={stats.stageCounts}
+          statusCounts={stats.statusCounts}
+          cancelledReturnedCount={stats.cancelledReturnedCount}
+          monthStartDate={stats.monthStartDate}
+          monthEndDate={stats.monthEndDate}
+          monthLabel={stats.monthLabel}
+        />
       </div>
 
       {stats.pendingProfitConfirmations > 0 && (

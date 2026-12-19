@@ -1,10 +1,12 @@
 import { prisma } from '@/lib/db';
-import { getBusinessMonthRange } from '@/lib/datetime';
+import { getBusinessMonthRange, toBusinessDateInput } from '@/lib/datetime';
 import { resolveTrackingMilestoneStage } from '@/lib/courier/stage-resolver';
+import { isCancelledOrReturnedStatus } from '@/lib/courier/normalization';
 
 export type DashboardStats = {
   createdShipments: number;
   deliveredShipments: number;
+  cancelledReturnedCount: number;
   monthlyRevenue: number;
   monthlyProfit: number;
   monthlyWeight: number;
@@ -12,12 +14,23 @@ export type DashboardStats = {
   recentShipments: unknown[];
   statusCounts: Record<string, number>;
   stageCounts: Record<number, number>;
+  monthStartDate: string;
+  monthEndDate: string;
+  monthLabel: string;
 };
 
 const ACTIVE_SHIPMENT_WHERE = { is_active: true };
 
 export async function getDashboardStats(month?: number, year?: number): Promise<DashboardStats> {
   const { gte: monthStart, lt: monthEnd } = getBusinessMonthRange(month, year);
+  const monthStartDate = toBusinessDateInput(monthStart);
+  const monthEndDate = toBusinessDateInput(new Date(monthEnd.getTime() - 1000));
+  const monthLabel = new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    month: 'long',
+    year: 'numeric',
+  }).format(monthStart);
+
   const monthWhere = {
     ...ACTIVE_SHIPMENT_WHERE,
     booked_date: { gte: monthStart, lt: monthEnd },
@@ -50,11 +63,11 @@ export async function getDashboardStats(month?: number, year?: number): Promise<
     }),
     prisma.shipment.groupBy({
       by: ['current_status'],
-      where: ACTIVE_SHIPMENT_WHERE,
+      where: monthWhere,
       _count: { _all: true },
     }),
     prisma.shipment.findMany({
-      where: ACTIVE_SHIPMENT_WHERE,
+      where: monthWhere,
       select: {
         id: true,
         current_status: true,
@@ -97,8 +110,13 @@ export async function getDashboardStats(month?: number, year?: number): Promise<
     return acc;
   }, {});
 
+  let cancelledReturnedCount = 0;
   const stageCounts: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0 };
   for (const s of activeShipmentsForStages) {
+    if (isCancelledOrReturnedStatus(s.current_status)) {
+      cancelledReturnedCount += 1;
+      continue;
+    }
     const stage = resolveTrackingMilestoneStage(s);
     if (stage >= 0 && stage <= 4) {
       stageCounts[stage] = (stageCounts[stage] || 0) + 1;
@@ -115,6 +133,7 @@ export async function getDashboardStats(month?: number, year?: number): Promise<
   return {
     createdShipments,
     deliveredShipments,
+    cancelledReturnedCount,
     monthlyRevenue: financials._sum.received_amount ?? 0,
     monthlyProfit,
     monthlyWeight,
@@ -122,5 +141,8 @@ export async function getDashboardStats(month?: number, year?: number): Promise<
     recentShipments: JSON.parse(JSON.stringify(recentShipments)),
     statusCounts,
     stageCounts,
+    monthStartDate,
+    monthEndDate,
+    monthLabel,
   };
 }

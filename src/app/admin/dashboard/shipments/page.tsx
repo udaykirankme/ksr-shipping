@@ -19,6 +19,14 @@ export default async function ShipmentsPage({
   const resolvedParams = searchParams ? await searchParams : {};
   const stage = typeof resolvedParams.stage === 'string' ? resolvedParams.stage : undefined;
   const status = typeof resolvedParams.status === 'string' ? resolvedParams.status : undefined;
+  const startDate =
+    typeof resolvedParams.startDate === 'string' && resolvedParams.startDate.trim()
+      ? resolvedParams.startDate.trim()
+      : undefined;
+  const endDate =
+    typeof resolvedParams.endDate === 'string' && resolvedParams.endDate.trim()
+      ? resolvedParams.endDate.trim()
+      : undefined;
 
   try {
     const initial = await getShipmentsList({
@@ -27,6 +35,8 @@ export default async function ShipmentsPage({
       isActive: true,
       stage,
       status,
+      startDate,
+      endDate,
     });
     initialShipments = initial.shipments;
     initialTotal = initial.total;
