@@ -73,7 +73,7 @@ export function getDefaultIstMatterDate(now: Date = new Date()): string {
   const ymd = toBusinessDateInput(now); // YYYY-MM-DD in Asia/Kolkata
   const [y, m, d] = ymd.split('-');
   if (!y || !m || !d) return '';
-  return `${d}.${m}.${y}`;
+  return `${d}-${m}-${y}`;
 }
 
 export function createEmptyMatterItem(item = '', qty = ''): MatterItemRow {
@@ -94,10 +94,10 @@ export function createMatterBox(boxNumber: number, seedEmptyRow = true): MatterB
 
 export function createDefaultMatterState(now: Date = new Date()): MatterDocumentState {
   return {
-    destinationCountry: 'USA',
+    destinationCountry: '',
     place: 'Hyderabad',
     date: getDefaultIstMatterDate(now),
-    service: 'UPS EXPRESS SAVER',
+    service: '',
     receiverName: '',
     receiverAddress: '',
     receiverPhone: '',
@@ -189,34 +189,415 @@ export function sanitizeKycReferenceNote(raw: string): string {
   return masked.replace(/\s{2,}/g, ' ').trim() || DEFAULT_SENDER_KYC_NOTE;
 }
 
-const NUMBER_WORD_MAP: Record<string, string> = {
-  one: '1',
-  two: '2',
-  three: '3',
-  four: '4',
-  five: '5',
-  six: '6',
-  seven: '7',
-  eight: '8',
-  nine: '9',
-  ten: '10',
-  eleven: '11',
-  twelve: '12',
-  thirteen: '13',
-  fourteen: '14',
-  fifteen: '15',
-  sixteen: '16',
-  seventeen: '17',
-  eighteen: '18',
-  nineteen: '19',
-  twenty: '20',
+const NUMBER_WORD_MAP: Record<string, number> = {
+  zero: 0,
+  one: 1,
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  nine: 9,
+  ten: 10,
+  eleven: 11,
+  twelve: 12,
+  thirteen: 13,
+  fourteen: 14,
+  fifteen: 15,
+  sixteen: 16,
+  seventeen: 17,
+  eighteen: 18,
+  nineteen: 19,
+  twenty: 20,
+  thirty: 30,
+  forty: 40,
+  fifty: 50,
+  sixty: 60,
+  seventy: 70,
+  eighty: 80,
+  ninety: 90,
 };
 
+const NUMBER_HOMOPHONE_MAP: Record<string, string> = {
+  won: '1',
+  to: '2',
+  too: '2',
+  tree: '3',
+  for: '4',
+  sex: '6',
+  ate: '8',
+};
+
+const QTY_UNITS_PATTERN =
+  "(?:kg|kgs|g|gm|gms|grams|ml|l|pcs|pc|piece|pieces|pkt|pkts|pack|packs|packet|packets|nos|no|box|boxes|set|sets|pair|pairs|bottle|bottles|jar|jars|tin|tins|bag|bags)";
+
 function normalizeSpokenNumbers(text: string): string {
-  return text.replace(
-    /\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)\b/gi,
-    (m) => NUMBER_WORD_MAP[m.toLowerCase()] || m
+  // First convert compound tens + units (including common unit homophones like "twenty to")
+  let out = text.replace(
+    /\b(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[\s-]+(one|won|two|to|too|three|tree|four|for|five|six|sex|seven|eight|ate|nine)\b/gi,
+    (_, tens: string, ones: string) => {
+      const t = NUMBER_WORD_MAP[tens.toLowerCase()] ?? 0;
+      const onesKey = ones.toLowerCase();
+      const o =
+        NUMBER_WORD_MAP[onesKey] ??
+        (NUMBER_HOMOPHONE_MAP[onesKey] ? Number(NUMBER_HOMOPHONE_MAP[onesKey]) : 0);
+      return String(t + o);
+    }
   );
+
+  // Convert unambiguous number words anywhere
+  out = out.replace(
+    /\b(zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)\b/gi,
+    (m) => {
+      const val = NUMBER_WORD_MAP[m.toLowerCase()];
+      return val !== undefined ? String(val) : m;
+    }
+  );
+
+  // Convert explicit qty-marker homophones anywhere (e.g. "sweets x to", "qty for")
+  out = out.replace(
+    /\b(qty|quantity|count|no\.?|number|x|×)\s*[:=-]?\s*(won|to|too|tree|for|sex|ate)\b/gi,
+    (_, prefix: string, word: string) =>
+      `${prefix} ${NUMBER_HOMOPHONE_MAP[word.toLowerCase()] || word}`
+  );
+
+  // Handle "hundred" / "1 hundred" / "a dozen" / "dozen"
+  out = out
+    .replace(/\b(\d+)\s+hundred\b/gi, (_, d: string) => String(Number(d) * 100))
+    .replace(/\b(?:one|a)?\s*dozen\b/gi, '12');
+
+  return out;
+}
+
+/**
+ * Converts Web Speech number homophones ("won", "to"/"too", "tree", "for", "sex", "ate")
+ * only when they appear in quantity positions (standalone, trailing, or leading a segment),
+ * so middle-of-phrase English words like "READY TO EAT" or "DRESS FOR KIDS" remain intact.
+ */
+function normalizeEdgeHomophones(segment: string): string {
+  const trimmed = segment.trim();
+  const lower = trimmed.toLowerCase();
+  if (NUMBER_HOMOPHONE_MAP[lower]) {
+    return NUMBER_HOMOPHONE_MAP[lower];
+  }
+
+  let out = trimmed;
+
+  // Trailing homophone at the end of segment (optionally followed by a unit like "pcs" / "packs")
+  const trailingHomoRe = new RegExp(
+    `^(.+?)\\s+(won|to|too|tree|for|sex|ate)(\\s+${QTY_UNITS_PATTERN}\\b)?$`,
+    'i'
+  );
+  const trailingMatch = out.match(trailingHomoRe);
+  if (trailingMatch) {
+    const mapped = NUMBER_HOMOPHONE_MAP[trailingMatch[2].toLowerCase()];
+    if (mapped) {
+      out = `${trailingMatch[1]} ${mapped}${trailingMatch[3] || ''}`;
+    }
+  }
+
+  // Leading homophone at the start of segment before an item noun / unit ("for dresses", "to toys", "to packs snacks")
+  const leadingHomoRe = /^(won|to|too|tree|for|sex|ate)\s+([a-zA-Z].+)$/i;
+  const leadingMatch = out.match(leadingHomoRe);
+  if (leadingMatch) {
+    const mapped = NUMBER_HOMOPHONE_MAP[leadingMatch[1].toLowerCase()];
+    if (mapped) {
+      out = `${mapped} ${leadingMatch[2]}`;
+    }
+  }
+
+  return out;
+}
+
+const DICTATION_FILLER_WORDS = new Set([
+  'to',
+  'too',
+  'for',
+  'won',
+  'tree',
+  'sex',
+  'ate',
+  'twice',
+  'once',
+  'thrice',
+  'max',
+  'maximum',
+  'min',
+  'minimum',
+  'ok',
+  'okay',
+  'yes',
+  'no',
+  'yeah',
+  'yep',
+  'nope',
+  'um',
+  'uh',
+  'ah',
+  'erm',
+  'hmm',
+  'please',
+  'thanks',
+  'thank you',
+  'next',
+  'done',
+  'stop',
+  'wait',
+  'hello',
+  'hi',
+  'hey',
+]);
+
+const STANDALONE_ITEM_MISHEARINGS: Record<string, string> = {
+  SLACKS: 'SNACKS',
+  PRESSES: 'DRESSES',
+};
+
+const WORD_ITEM_MISHEARINGS: Array<[RegExp, string]> = [
+  [/\bPICKEL\b/g, 'PICKLE'],
+  [/\bPICKELS\b/g, 'PICKLES'],
+  [/\bPICKET\b/g, 'PICKLE'],
+  [/\bPICKETS\b/g, 'PICKLES'],
+  [/\bGRACIAS\b/g, 'DRESSES'],
+  [/\b(LADIES|KIDS|CHILDRENS?|BABY|COTTON|SILK|PARTY)\s+PRESSES\b/g, '$1 DRESSES'],
+];
+
+export function correctPackingItemMishearings(rawItem: string): string {
+  let out = rawItem.replace(/\s+/g, ' ').trim().toUpperCase();
+  if (!out) return out;
+
+  if (STANDALONE_ITEM_MISHEARINGS[out]) {
+    return STANDALONE_ITEM_MISHEARINGS[out];
+  }
+
+  for (const [pattern, replacement] of WORD_ITEM_MISHEARINGS) {
+    out = out.replace(pattern, replacement);
+  }
+
+  return out.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Normalizes a packing item name for matching (trim, uppercase, collapse spaces,
+ * mishearing cleanup, and basic singular/plural normalization like DRESSES -> DRESS,
+ * SWEETS -> SWEET, TOYS -> TOY, SNACKS -> SNACK, BOOKS -> BOOK).
+ */
+export function normalizePackingItemKey(rawItem: string): string {
+  const base = correctPackingItemMishearings(rawItem);
+  if (!base) return '';
+
+  const words = base.split(' ');
+  const last = words[words.length - 1];
+  let singular = last;
+
+  if (last.length > 4 && last.endsWith('IES')) {
+    singular = `${last.slice(0, -3)}Y`;
+  } else if (last.length > 4 && /(?:CH|SH|SS|X|Z)ES$/i.test(last)) {
+    singular = last.slice(0, -2);
+  } else if (
+    last.length > 3 &&
+    last.endsWith('S') &&
+    !/(?:SS|US|IS|AS|OS)$/i.test(last)
+  ) {
+    singular = last.slice(0, -1);
+  }
+
+  words[words.length - 1] = singular;
+  return words.join(' ');
+}
+
+export function isIgnoredDictationFiller(raw: string): boolean {
+  const cleaned = (raw || '')
+    .replace(/[.!?]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  if (!cleaned) return true;
+  return DICTATION_FILLER_WORDS.has(cleaned);
+}
+
+export function parseStandaloneDictatedQty(raw: string): string | null {
+  const trimmed = (raw || '').replace(/[.!?]+$/, '').trim();
+  if (!trimmed || isIgnoredDictationFiller(trimmed)) return null;
+
+  // Only convert unambiguous numbers/words (or explicit "qty to") — never bare homophones like "to" or "for"
+  const normalized = normalizeSpokenNumbers(trimmed);
+  if (!normalized || isIgnoredDictationFiller(normalized)) return null;
+
+  const qtyRe = new RegExp(
+    `^(?:(?:qty|quantity|count|no\\.?|number|x|×)\\s*[:=-]?\\s*)?(\\d+(?:\\.\\d+)?(?:\\s*${QTY_UNITS_PATTERN})?)$`,
+    'i'
+  );
+  const match = normalized.match(qtyRe);
+  if (!match) return null;
+  return match[1].replace(/\s+/g, ' ').trim().toUpperCase();
+}
+
+export interface DictatedChunkItem {
+  item: string;
+  normalizedKey: string;
+  qty: string;
+  hasExplicitQty: boolean;
+}
+
+export interface DictatedChunkResult {
+  items: DictatedChunkItem[];
+  standaloneQty: string | null;
+  ignoredFiller: boolean;
+}
+
+/**
+ * Parses a live voice-dictation transcript chunk.
+ * Returns parsed { item, normalizedKey, qty, hasExplicitQty } rows, or a standaloneQty
+ * when the speaker paused and spoke only an unambiguous count (e.g. "5", "two") after an item.
+ */
+export function parseDictatedChunk(transcript: string): DictatedChunkResult {
+  const rawTrimmed = (transcript || '').trim();
+  if (!rawTrimmed) {
+    return { items: [], standaloneQty: null, ignoredFiller: false };
+  }
+
+  if (isIgnoredDictationFiller(rawTrimmed)) {
+    return { items: [], standaloneQty: null, ignoredFiller: true };
+  }
+
+  const normalized = normalizeSpokenNumbers(rawTrimmed).trim();
+  if (!normalized) {
+    return { items: [], standaloneQty: null, ignoredFiller: false };
+  }
+
+  const wholeStandalone = parseStandaloneDictatedQty(normalized);
+  if (wholeStandalone) {
+    return { items: [], standaloneQty: wholeStandalone, ignoredFiller: false };
+  }
+
+  // Split multi-item continuous speech carefully without breaking leading-qty phrases like "5 snacks"
+  // or splitting units like "2 kgs" into "2" + "kgs".
+  const trailingSplitRe = new RegExp(
+    `([a-zA-Z]{2,}(?:\\s+[a-zA-Z0-9-]+)*?\\s+(?:(?:qty|quantity|count|no\\.?|number|x)\\s*[:=-]?\\s*)?\\d+(?:\\.\\d+)?(?:\\s+${QTY_UNITS_PATTERN}\\b)?)\\s+(?=(?!${QTY_UNITS_PATTERN}\\b)[a-zA-Z])`,
+    'gi'
+  );
+  const leadingPairSplitRe = new RegExp(
+    `(^\\d+(?:\\.\\d+)?(?:\\s+${QTY_UNITS_PATTERN}\\b)?\\s+[a-zA-Z][a-zA-Z\\s-]*?)\\s+(?=\\d+(?:\\.\\d+)?(?:\\s+${QTY_UNITS_PATTERN}\\b)?\\s+[a-zA-Z])`,
+    'i'
+  );
+
+  const coarseSegments = normalized
+    .replace(/([a-zA-Z])[.!?]+\s+(?=[a-zA-Z0-9])/g, '$1, ')
+    .replace(/\band\b/gi, ',')
+    .split(/[,;\n]+/)
+    .map((s) =>
+      s
+        .replace(/^\d+[.)]\s+(?=\S)/, '')
+        .replace(/^[-•*]\s*/, '')
+        .replace(/[.!?]+$/, '')
+        .trim()
+    )
+    .filter(Boolean);
+
+  const segments: string[] = [];
+  for (const coarse of coarseSegments) {
+    if (isIgnoredDictationFiller(coarse)) continue;
+    let working = normalizeEdgeHomophones(coarse);
+    if (/^\d/.test(working)) {
+      while (leadingPairSplitRe.test(working)) {
+        working = working.replace(leadingPairSplitRe, '$1,');
+      }
+    }
+    const subParts = working.split(',').map((p) => p.trim()).filter(Boolean);
+    for (const part of subParts) {
+      if (isIgnoredDictationFiller(part)) continue;
+      const normalizedPart = normalizeEdgeHomophones(part);
+      const expanded = /^\d/.test(normalizedPart)
+        ? normalizedPart
+        : normalizedPart.replace(trailingSplitRe, '$1,');
+      for (const s of expanded.split(',')) {
+        const t = s.replace(/[.!?]+$/, '').trim();
+        if (!t || isIgnoredDictationFiller(t)) continue;
+        const edgeDone = normalizeEdgeHomophones(t);
+        if (edgeDone) segments.push(edgeDone);
+      }
+    }
+  }
+
+  const items: DictatedChunkItem[] = [];
+
+  const leadingQtyRe = new RegExp(
+    `^(\\d+(?:\\.\\d+)?(?:\\s*${QTY_UNITS_PATTERN}\\b)?)\\s*(?:[xX×]\\s*)?(?:of\\s+)?([a-zA-Z].+)$`,
+    'i'
+  );
+  const trailingQtyRe = new RegExp(
+    `^(.+?)(?:\\s*[-–:=×]\\s*|\\s+[xX]\\s*|\\s+(?:qty|quantity|count|no\\.?|number)\\s*[:=-]?\\s*|\\s+)(\\d+(?:\\.\\d+)?(?:\\s*${QTY_UNITS_PATTERN}\\b)?)$`,
+    'i'
+  );
+
+  for (const seg of segments) {
+    const cleaned = seg
+      .replace(/^\d+[.)]\s+(?=\S)/, '')
+      .replace(/^[-•*]\s*/, '')
+      .replace(/[.!?]+$/, '')
+      .trim();
+    if (!cleaned || isIgnoredDictationFiller(cleaned)) continue;
+
+    // Standalone quantity segment (e.g. "snacks, 5." -> updates previous item's qty)
+    const segStandalone = parseStandaloneDictatedQty(cleaned);
+    if (segStandalone) {
+      if (items.length > 0) {
+        items[items.length - 1].qty = segStandalone;
+        items[items.length - 1].hasExplicitQty = true;
+      }
+      continue;
+    }
+
+    // Leading quantity like "5 snacks", "2 packs snacks", "3x sweets"
+    const leadingQtyMatch = cleaned.match(leadingQtyRe);
+    if (leadingQtyMatch) {
+      const rawName = leadingQtyMatch[2].trim();
+      if (isIgnoredDictationFiller(rawName)) continue;
+      const displayItem = correctPackingItemMishearings(rawName);
+      const normalizedKey = normalizePackingItemKey(rawName);
+      items.push({
+        item: displayItem,
+        normalizedKey,
+        qty: leadingQtyMatch[1].replace(/\s+/g, ' ').trim().toUpperCase(),
+        hasExplicitQty: true,
+      });
+      continue;
+    }
+
+    // Trailing quantity like "snacks 5", "snacks qty 5", "sweets x 5", "pickles - 2 kgs"
+    const trailingQtyMatch = cleaned.match(trailingQtyRe);
+    if (trailingQtyMatch) {
+      const rawName = trailingQtyMatch[1].replace(/[-–:=]+$/, '').trim();
+      if (isIgnoredDictationFiller(rawName)) continue;
+      const displayItem = correctPackingItemMishearings(rawName);
+      const normalizedKey = normalizePackingItemKey(rawName);
+      items.push({
+        item: displayItem,
+        normalizedKey,
+        qty: trailingQtyMatch[2].replace(/\s+/g, ' ').trim().toUpperCase(),
+        hasExplicitQty: true,
+      });
+      continue;
+    }
+
+    const displayItem = correctPackingItemMishearings(cleaned);
+    const normalizedKey = normalizePackingItemKey(cleaned);
+    items.push({
+      item: displayItem,
+      normalizedKey,
+      qty: '1',
+      hasExplicitQty: false,
+    });
+  }
+
+  return {
+    items,
+    standaloneQty: null,
+    ignoredFiller: items.length === 0,
+  };
 }
 
 /**
@@ -225,54 +606,10 @@ function normalizeSpokenNumbers(text: string): string {
  * continuous speech ("snack 1 sweet 2 ladies dress 1").
  */
 export function parseDictatedItems(transcript: string): Array<{ item: string; qty: string }> {
-  const normalized = normalizeSpokenNumbers(transcript || '').trim();
-  if (!normalized) return [];
-
-  // Insert separator after a trailing numeric quantity if immediately followed by another item word
-  const prepared = normalized
-    .replace(/\band\b/gi, ',')
-    .replace(/(\b\d+(?:\.\d+)?(?:\s*(?:kg|kgs|pcs|pc|pkt|pkts|pack|packs|nos|no))?)\s+(?=[a-zA-Z])/gi, '$1,');
-
-  const segments = prepared
-    .split(/[,;\n]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-
-  const results: Array<{ item: string; qty: string }> = [];
-
-  for (const seg of segments) {
-    const cleaned = seg.replace(/^[\d]+[.)]\s*/, '').replace(/^[-•*]\s*/, '').trim();
-    if (!cleaned) continue;
-
-    // Leading quantity like "2 snacks" or "3x sweets"
-    const leadingQtyMatch = cleaned.match(/^(\d+(?:\.\d+)?)\s*(?:x\s*)?([a-zA-Z].+)$/i);
-    if (leadingQtyMatch) {
-      results.push({
-        item: leadingQtyMatch[2].trim().toUpperCase(),
-        qty: leadingQtyMatch[1].trim(),
-      });
-      continue;
-    }
-
-    // Trailing quantity like "ladies dress 1" or "pickles - 2" or "sweets x 3"
-    const trailingQtyMatch = cleaned.match(
-      /^(.+?)\s*(?:[-–:=xX×]\s*|\s+)(\d+(?:\.\d+)?(?:\s*(?:kg|kgs|pcs|pkt|pkts|nos))?)$/i
-    );
-    if (trailingQtyMatch) {
-      results.push({
-        item: trailingQtyMatch[1].replace(/[-–:=]+$/, '').trim().toUpperCase(),
-        qty: trailingQtyMatch[2].trim().toUpperCase(),
-      });
-      continue;
-    }
-
-    results.push({
-      item: cleaned.toUpperCase(),
-      qty: '1',
-    });
-  }
-
-  return results;
+  return parseDictatedChunk(transcript).items.map(({ item, qty }) => ({
+    item,
+    qty,
+  }));
 }
 
 function extractPhoneFromLine(line: string): { phone: string; remaining: string } {
@@ -433,7 +770,9 @@ export function parseMatterSmartPaste(
     }
     const dateMatch = line.match(/^date\s*[:=-]\s*(.+)$/i);
     if (dateMatch) {
-      next.date = dateMatch[1].trim();
+      next.date = dateMatch[1]
+        .trim()
+        .replace(/^(\d{1,2})[./](\d{1,2})[./](\d{2,4})$/, '$1-$2-$3');
       continue;
     }
 
@@ -668,24 +1007,52 @@ export function escapeMatterHtml(text: string | number | null | undefined): stri
 }
 
 export function buildMatterPdfFilename(state: MatterDocumentState): string {
-  const sanitizePart = (raw: string, fallback: string) =>
-    (raw || fallback)
+  const sanitizePart = (raw: string) =>
+    (raw || '')
       .trim()
       .toUpperCase()
       .replace(/[^A-Z0-9._-]+/g, '-')
-      .replace(/^-+|-+$/g, '') || fallback;
+      .replace(/^-+|-+$/g, '');
 
-  const country = sanitizePart(state.destinationCountry, 'DEST');
-  const receiver = sanitizePart(state.receiverName, 'RECEIVER');
-  const date = sanitizePart(state.date || getDefaultIstMatterDate(), 'TODAY');
-  return `Matter-${country}-${receiver}-${date}`;
+  const parts = [
+    'Doc',
+    sanitizePart(state.destinationCountry),
+    sanitizePart(state.receiverName),
+    sanitizePart(state.date || getDefaultIstMatterDate()) || 'TODAY',
+  ].filter(Boolean);
+
+  return parts.join('-');
 }
 
 export function buildMatterSheetStyles(m: MatterTierMetrics): string {
   return `
     * { box-sizing: border-box; }
+    .matter-watermark-layer {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      pointer-events: none;
+      overflow: hidden;
+      z-index: 1;
+    }
+    .matter-watermark-img {
+      width: 54%;
+      max-width: 430px;
+      height: auto;
+      object-fit: contain;
+      transform: translateY(4%) rotate(-22deg);
+      opacity: 0.085;
+      filter: grayscale(100%) contrast(0.95);
+      user-select: none;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }
     .matter-sheet {
-      background: #ffffff;
+      position: relative;
+      z-index: 2;
+      background: transparent;
       color: #1A1A1A;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
       font-size: ${m.baseFontPx}px;
@@ -694,6 +1061,7 @@ export function buildMatterSheetStyles(m: MatterTierMetrics): string {
       width: 100%;
     }
     .matter-header {
+      background: #ffffff;
       display: flex;
       justify-content: space-between;
       align-items: center;
@@ -839,7 +1207,7 @@ export function buildMatterSheetStyles(m: MatterTierMetrics): string {
       border: 1px solid #FED7AA;
       border-radius: 8px;
       overflow: hidden;
-      background: #ffffff;
+      background: transparent;
     }
     .matter-box-header {
       background: #FFF2E6;
@@ -949,8 +1317,19 @@ export function buildMatterSheetInnerHtml(
   logoSrc: string = '/logo.png'
 ): string {
   const totals = calcTotalWeights(state.boxes);
-  const country = (state.destinationCountry || 'DESTINATION').trim().toUpperCase();
-  const service = (state.service || 'EXPRESS').trim().toUpperCase();
+  const country = (state.destinationCountry || '').trim().toUpperCase();
+  const service = (state.service || '').trim().toUpperCase();
+  const routeTitle =
+    country && service
+      ? `PACKAGE TO ${country} BY ${service}`
+      : country
+      ? `PACKAGE TO ${country}`
+      : service
+      ? `PACKAGE BY ${service}`
+      : 'PACKAGE MATTER';
+  const servicePillHtml = service
+    ? `<div class="matter-service-pill">SERVICE: ${escapeMatterHtml(service)}</div>`
+    : '';
   const place = (state.place || 'Hyderabad').trim();
   const date = (state.date || getDefaultIstMatterDate()).trim();
   const receiverName = (state.receiverName || '—').trim();
@@ -1014,8 +1393,8 @@ export function buildMatterSheetInnerHtml(
       </div>
 
       <div class="matter-route-banner">
-        <div class="matter-route-title">PACKAGE TO ${escapeMatterHtml(country)} BY ${escapeMatterHtml(service)}</div>
-        <div class="matter-service-pill">SERVICE: ${escapeMatterHtml(service)}</div>
+        <div class="matter-route-title">${escapeMatterHtml(routeTitle)}</div>
+        ${servicePillHtml}
       </div>
 
       <div class="matter-parties-grid">
@@ -1086,12 +1465,15 @@ export function buildMatterPrintDocumentHtml(
       print-color-adjust: exact;
     }
     .print-page-frame {
+      position: relative;
       width: 210mm;
       height: 296.5mm;
       overflow: hidden;
       background: #ffffff;
     }
     .print-scale-wrap {
+      position: relative;
+      z-index: 2;
       width: ${100 / clampedScale}%;
       transform: scale(${clampedScale});
       transform-origin: top left;
@@ -1101,6 +1483,9 @@ export function buildMatterPrintDocumentHtml(
 </head>
 <body>
   <div class="print-page-frame">
+    <div class="matter-watermark-layer" aria-hidden="true">
+      <img src="${escapeMatterHtml(logoSrc)}" alt="" class="matter-watermark-img" />
+    </div>
     <div class="print-scale-wrap">
       ${innerHtml}
     </div>
@@ -1162,10 +1547,20 @@ export function exportMatterSinglePagePdf(
     }, 3000);
   };
 
-  const img = doc.querySelector('img');
-  if (img && !img.complete) {
-    img.addEventListener('load', () => setTimeout(triggerPrint, 50), { once: true });
-    img.addEventListener('error', () => setTimeout(triggerPrint, 50), { once: true });
+  const imgs = Array.from(doc.querySelectorAll('img'));
+  const pendingImgs = imgs.filter((img) => !img.complete);
+  if (pendingImgs.length > 0) {
+    let remaining = pendingImgs.length;
+    const onSettled = () => {
+      remaining -= 1;
+      if (remaining <= 0) {
+        setTimeout(triggerPrint, 50);
+      }
+    };
+    for (const img of pendingImgs) {
+      img.addEventListener('load', onSettled, { once: true });
+      img.addEventListener('error', onSettled, { once: true });
+    }
     setTimeout(triggerPrint, 600);
   } else {
     setTimeout(triggerPrint, 120);

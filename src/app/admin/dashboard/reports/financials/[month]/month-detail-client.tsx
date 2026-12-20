@@ -702,7 +702,7 @@ export function MonthDetailClient({ month }: MonthDetailClientProps) {
         </div>
       </div>
 
-      {/* Breakdowns Grid (2x2) */}
+      {/* Breakdowns Grid (Carrier & Shipment Type) */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* By Carrier / Service */}
         <div className="bg-white rounded-3xl p-6 border border-gray-100 shadow-xs space-y-4">
@@ -824,127 +824,6 @@ export function MonthDetailClient({ month }: MonthDetailClientProps) {
                   </div>
                 );
               })}
-            </div>
-          )}
-        </div>
-
-        {/* Top 5 Customers by Profit */}
-        <div className="bg-white rounded-3xl p-6 border border-gray-100 shadow-xs space-y-4">
-          <div className="flex items-center justify-between">
-            <h2 className="text-base font-bold text-gray-900 flex items-center gap-2">
-              <Users className="w-5 h-5 text-orange-500" />
-              Top 5 Customers by Profit
-            </h2>
-          </div>
-
-          {!data?.topCustomers.length ? (
-            <p className="text-sm text-gray-400 py-4">
-              No customer profit records for this month.
-            </p>
-          ) : (
-            <div className="divide-y divide-gray-100">
-              {data.topCustomers.map((c, idx) => (
-                <div
-                  key={`${c.customerId || c.mobile || c.name}-${idx}`}
-                  className="py-3 first:pt-0 last:pb-0 flex items-center justify-between gap-3"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <span className="w-6 h-6 rounded-full bg-orange-50 text-orange-600 text-xs font-bold flex items-center justify-center shrink-0">
-                      {idx + 1}
-                    </span>
-                    <div className="min-w-0">
-                      {c.customerId ? (
-                        <Link
-                          href={`/admin/dashboard/reports/customers/${c.customerId}`}
-                          className="text-sm font-semibold text-gray-900 hover:text-orange-600 truncate block"
-                        >
-                          {c.name}
-                        </Link>
-                      ) : (
-                        <p className="text-sm font-semibold text-gray-900 truncate">
-                          {c.name}
-                        </p>
-                      )}
-                      <p className="text-xs text-gray-500 truncate">
-                        {c.mobile} · {c.shipments}{" "}
-                        {c.shipments === 1 ? "shipment" : "shipments"} ·{" "}
-                        {formatKgs(c.totalKgs)}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="text-right shrink-0">
-                    <p
-                      className={`text-sm font-bold tabular-nums ${
-                        c.profit < 0 ? "text-red-600" : "text-emerald-600"
-                      }`}
-                    >
-                      {formatCurrency(c.profit)}
-                    </p>
-                    <p className="text-[11px] text-gray-500 tabular-nums">
-                      Rev: {formatCurrency(c.revenue)}
-                    </p>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-
-        {/* Top Destinations */}
-        <div className="bg-white rounded-3xl p-6 border border-gray-100 shadow-xs space-y-4">
-          <div className="flex items-center justify-between">
-            <h2 className="text-base font-bold text-gray-900 flex items-center gap-2">
-              <Globe2 className="w-5 h-5 text-orange-500" />
-              Top Destinations
-            </h2>
-            <span className="text-xs text-gray-500">
-              {data?.byCountry.length || 0} countries
-            </span>
-          </div>
-
-          {!data?.byCountry.length ? (
-            <p className="text-sm text-gray-400 py-4">
-              No destination data for this month.
-            </p>
-          ) : (
-            <div className="space-y-4">
-              <div className="flex flex-wrap gap-2">
-                {data.byCountry.map((country) => (
-                  <div
-                    key={country.country}
-                    className="px-3 py-1.5 rounded-xl bg-orange-50/70 border border-orange-200/80 text-xs"
-                  >
-                    <span className="font-bold text-gray-900">{country.country}</span>{" "}
-                    <span className="text-orange-700 font-semibold">
-                      ({country.shipments})
-                    </span>{" "}
-                    <span className="text-gray-500">· {formatKgs(country.totalKgs)}</span>
-                  </div>
-                ))}
-              </div>
-
-              {data.topDestinations.length > 0 && (
-                <div className="divide-y divide-gray-100 max-h-48 overflow-y-auto pr-1">
-                  {data.topDestinations.slice(0, 8).map((dest, idx) => (
-                    <div
-                      key={`${dest.city}-${dest.country}-${idx}`}
-                      className="py-2 flex items-center justify-between gap-2 text-xs"
-                    >
-                      <div className="min-w-0">
-                        <span className="font-semibold text-gray-900">{dest.city}</span>
-                        <span className="text-gray-400 ml-1.5">({dest.country})</span>
-                      </div>
-                      <div className="text-right shrink-0 tabular-nums text-gray-600">
-                        <strong className="text-gray-900">{dest.shipments}</strong> ·{" "}
-                        {formatKgs(dest.totalKgs)} ·{" "}
-                        <span className="font-semibold text-emerald-700">
-                          {formatCurrency(dest.profit)}
-                        </span>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
             </div>
           )}
         </div>
@@ -1163,6 +1042,130 @@ export function MonthDetailClient({ month }: MonthDetailClientProps) {
             </div>
           </>
         )}
+      </div>
+
+      {/* Top Customers & Top Destinations Grid */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* Top 5 Customers by Profit */}
+        <div className="bg-white rounded-3xl p-6 border border-gray-100 shadow-xs space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-bold text-gray-900 flex items-center gap-2">
+              <Users className="w-5 h-5 text-orange-500" />
+              Top 5 Customers by Profit
+            </h2>
+          </div>
+
+          {!data?.topCustomers.length ? (
+            <p className="text-sm text-gray-400 py-4">
+              No customer profit records for this month.
+            </p>
+          ) : (
+            <div className="divide-y divide-gray-100">
+              {data.topCustomers.map((c, idx) => (
+                <div
+                  key={`${c.customerId || c.mobile || c.name}-${idx}`}
+                  className="py-3 first:pt-0 last:pb-0 flex items-center justify-between gap-3"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <span className="w-6 h-6 rounded-full bg-orange-50 text-orange-600 text-xs font-bold flex items-center justify-center shrink-0">
+                      {idx + 1}
+                    </span>
+                    <div className="min-w-0">
+                      {c.customerId ? (
+                        <Link
+                          href={`/admin/dashboard/reports/customers/${c.customerId}`}
+                          className="text-sm font-semibold text-gray-900 hover:text-orange-600 truncate block"
+                        >
+                          {c.name}
+                        </Link>
+                      ) : (
+                        <p className="text-sm font-semibold text-gray-900 truncate">
+                          {c.name}
+                        </p>
+                      )}
+                      <p className="text-xs text-gray-500 truncate">
+                        {c.mobile} · {c.shipments}{" "}
+                        {c.shipments === 1 ? "shipment" : "shipments"} ·{" "}
+                        {formatKgs(c.totalKgs)}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <p
+                      className={`text-sm font-bold tabular-nums ${
+                        c.profit < 0 ? "text-red-600" : "text-emerald-600"
+                      }`}
+                    >
+                      {formatCurrency(c.profit)}
+                    </p>
+                    <p className="text-[11px] text-gray-500 tabular-nums">
+                      Rev: {formatCurrency(c.revenue)}
+                    </p>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Top Destinations */}
+        <div className="bg-white rounded-3xl p-6 border border-gray-100 shadow-xs space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-bold text-gray-900 flex items-center gap-2">
+              <Globe2 className="w-5 h-5 text-orange-500" />
+              Top Destinations
+            </h2>
+            <span className="text-xs text-gray-500">
+              {data?.byCountry.length || 0} countries
+            </span>
+          </div>
+
+          {!data?.byCountry.length ? (
+            <p className="text-sm text-gray-400 py-4">
+              No destination data for this month.
+            </p>
+          ) : (
+            <div className="space-y-4">
+              <div className="flex flex-wrap gap-2">
+                {data.byCountry.map((country) => (
+                  <div
+                    key={country.country}
+                    className="px-3 py-1.5 rounded-xl bg-orange-50/70 border border-orange-200/80 text-xs"
+                  >
+                    <span className="font-bold text-gray-900">{country.country}</span>{" "}
+                    <span className="text-orange-700 font-semibold">
+                      ({country.shipments})
+                    </span>{" "}
+                    <span className="text-gray-500">· {formatKgs(country.totalKgs)}</span>
+                  </div>
+                ))}
+              </div>
+
+              {data.topDestinations.length > 0 && (
+                <div className="divide-y divide-gray-100 max-h-48 overflow-y-auto pr-1">
+                  {data.topDestinations.slice(0, 8).map((dest, idx) => (
+                    <div
+                      key={`${dest.city}-${dest.country}-${idx}`}
+                      className="py-2 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <span className="font-semibold text-gray-900">{dest.city}</span>
+                        <span className="text-gray-400 ml-1.5">({dest.country})</span>
+                      </div>
+                      <div className="text-right shrink-0 tabular-nums text-gray-600">
+                        <strong className="text-gray-900">{dest.shipments}</strong> ·{" "}
+                        {formatKgs(dest.totalKgs)} ·{" "}
+                        <span className="font-semibold text-emerald-700">
+                          {formatCurrency(dest.profit)}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Month Shipments Table (Searchable & Sortable) */}
