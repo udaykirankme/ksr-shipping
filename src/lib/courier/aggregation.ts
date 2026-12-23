@@ -182,8 +182,19 @@ function getCanonicalAction(status: string, cleanRemark: string): string {
   }
   if (
     statusLower === 'delivered' ||
-    (statusLower.includes('deliver') && !statusLower.includes('out for delivery') && !statusLower.includes('return')) ||
-    (remarkLower.includes('delivered') && !remarkLower.includes('out for delivery') && !remarkLower.includes('return'))
+    (statusLower.includes('deliver') &&
+      !statusLower.includes('out for delivery') &&
+      !statusLower.includes('return') &&
+      !statusLower.includes('estimated delivery')) ||
+    (remarkLower.includes('delivered') &&
+      !remarkLower.includes('out for delivery') &&
+      !remarkLower.includes('return') &&
+      !remarkLower.includes('will be delivered') &&
+      !remarkLower.includes('expected to be delivered') &&
+      !remarkLower.includes('to be delivered') &&
+      !remarkLower.includes('not delivered') &&
+      !remarkLower.includes('unable to deliver') &&
+      !remarkLower.includes('unsuccessful'))
   ) {
     return 'Delivered';
   }

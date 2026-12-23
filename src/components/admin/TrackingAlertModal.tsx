@@ -15,12 +15,20 @@ import {
 } from "lucide-react";
 import { TrackingAlertItem } from "@/lib/courier/tracking-alerts";
 
+export interface RetrySyncResult {
+  new_events?: number;
+  current_status?: string;
+  skipped?: boolean;
+  reason?: string;
+}
+
 interface TrackingAlertModalProps {
   open: boolean;
   alerts: TrackingAlertItem[];
   hasSnoozedAlerts?: boolean;
+  externalNoUpdatesIds?: string[];
   onClose: () => void;
-  onRetrySync: (shipmentId: string) => Promise<void>;
+  onRetrySync: (shipmentId: string) => Promise<RetrySyncResult | void>;
   onChangeCarrier: (alert: TrackingAlertItem) => void;
   onUpdateManually: (alert: TrackingAlertItem) => void;
   onSnooze: (snoozeKey: string) => void;
@@ -31,6 +39,7 @@ export function TrackingAlertModal({
   open,
   alerts,
   hasSnoozedAlerts = false,
+  externalNoUpdatesIds,
   onClose,
   onRetrySync,
   onChangeCarrier,
@@ -39,7 +48,16 @@ export function TrackingAlertModal({
   onResetSnoozed,
 }: TrackingAlertModalProps) {
   const [syncingId, setSyncingId] = useState<string | null>(null);
-  const [syncMessage, setSyncMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const [syncMessages, setSyncMessages] = useState<
+    Record<
+      string,
+      {
+        type: "success" | "no_updates" | "error";
+        text: string;
+        detail?: string;
+      }
+    >
+  >({});
 
   useEffect(() => {
     if (typeof window !== "undefined") {
@@ -58,7 +76,7 @@ export function TrackingAlertModal({
 
   useEffect(() => {
     if (!open) {
-      setSyncMessage(null);
+      setSyncMessages({});
       return;
     }
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -72,19 +90,62 @@ export function TrackingAlertModal({
 
   const handleRetry = async (alert: TrackingAlertItem) => {
     if (syncingId) return;
-    setSyncingId(alert.shipment.id);
-    setSyncMessage(null);
+    const id = alert.shipment.id;
+    setSyncingId(id);
+    setSyncMessages((prev) => {
+      if (!prev[id]) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
     try {
-      await onRetrySync(alert.shipment.id);
-      setSyncMessage({
-        type: "success",
-        text: `Sync completed for ${alert.shipment.tracking_id}.`,
-      });
+      const res = await onRetrySync(id);
+      if (res && typeof res === "object") {
+        const count = Number(res.new_events ?? 0);
+        if (res.skipped && res.reason) {
+          setSyncMessages((prev) => ({
+            ...prev,
+            [id]: {
+              type: "no_updates",
+              text: `No new updates (${res.reason}).`,
+              detail: "Do you want to Update Manually or Snooze 24h below?",
+            },
+          }));
+        } else if (count === 0) {
+          setSyncMessages((prev) => ({
+            ...prev,
+            [id]: {
+              type: "no_updates",
+              text: "No new updates found from the carrier API.",
+              detail: "Do you want to Update Manually or Snooze 24h below?",
+            },
+          }));
+        } else {
+          setSyncMessages((prev) => ({
+            ...prev,
+            [id]: {
+              type: "success",
+              text: `Synced ${count} new ${count === 1 ? "update" : "updates"} (${res.current_status || "Updated"}).`,
+            },
+          }));
+        }
+      } else {
+        setSyncMessages((prev) => ({
+          ...prev,
+          [id]: {
+            type: "success",
+            text: "Sync completed.",
+          },
+        }));
+      }
     } catch (err: any) {
-      setSyncMessage({
-        type: "error",
-        text: err?.message || `Failed to sync ${alert.shipment.tracking_id}.`,
-      });
+      setSyncMessages((prev) => ({
+        ...prev,
+        [id]: {
+          type: "error",
+          text: err?.message || "Failed to sync tracking.",
+        },
+      }));
     } finally {
       setSyncingId(null);
     }
@@ -131,19 +192,6 @@ export function TrackingAlertModal({
           </button>
         </div>
 
-        {/* Status Feedback */}
-        {syncMessage && (
-          <div
-            className={`mx-6 mt-4 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-medium border ${
-              syncMessage.type === "success"
-                ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                : "bg-red-50 text-red-700 border-red-200"
-            }`}
-          >
-            {syncMessage.text}
-          </div>
-        )}
-
         {/* Alert Items List */}
         <div className="p-6 space-y-4 overflow-y-auto flex-1 min-h-0">
           {alerts.length === 0 ? (
@@ -153,6 +201,10 @@ export function TrackingAlertModal({
           ) : (
             alerts.map((alert) => {
               const isRowSyncing = syncingId === alert.shipment.id;
+              const rowFeedback = syncMessages[alert.shipment.id];
+              const highlightChoices =
+                rowFeedback?.type === "no_updates" ||
+                Boolean(externalNoUpdatesIds?.includes(alert.shipment.id));
               const isNoData = alert.alertType === "no_data";
               const destination =
                 alert.shipment.receiver_city || alert.shipment.destination || "Destination N/A";
@@ -207,13 +259,35 @@ export function TrackingAlertModal({
                     </div>
                   </div>
 
+                  {/* Per-Shipment Inline Sync Feedback */}
+                  {rowFeedback && (
+                    <div
+                      className={`px-3.5 py-2.5 rounded-xl text-xs font-medium border ${
+                        rowFeedback.type === "success"
+                          ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                          : rowFeedback.type === "no_updates"
+                          ? "bg-amber-50 text-amber-900 border-amber-200"
+                          : "bg-red-50 text-red-700 border-red-200"
+                      }`}
+                    >
+                      <p className="font-semibold">{rowFeedback.text}</p>
+                      {rowFeedback.detail && (
+                        <p className="text-[11px] opacity-90 mt-0.5">{rowFeedback.detail}</p>
+                      )}
+                    </div>
+                  )}
+
                   {/* 4 Actions */}
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
                     <button
                       type="button"
                       onClick={() => handleRetry(alert)}
                       disabled={Boolean(syncingId)}
-                      className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-orange-500 text-white hover:bg-orange-600 transition-colors disabled:opacity-50 cursor-pointer"
+                      className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition-all disabled:opacity-50 cursor-pointer ${
+                        highlightChoices
+                          ? "bg-orange-50 text-orange-700 border border-orange-200 hover:bg-orange-100"
+                          : "bg-orange-500 text-white hover:bg-orange-600"
+                      }`}
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${isRowSyncing ? "animate-spin" : ""}`} />
                       <span>{isRowSyncing ? "Syncing..." : "Retry Sync"}</span>
@@ -233,7 +307,11 @@ export function TrackingAlertModal({
                       type="button"
                       onClick={() => onUpdateManually(alert)}
                       disabled={Boolean(syncingId)}
-                      className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-gray-900 text-white hover:bg-gray-800 transition-colors disabled:opacity-50 cursor-pointer"
+                      className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition-all disabled:opacity-50 cursor-pointer ${
+                        highlightChoices
+                          ? "bg-orange-500 text-white hover:bg-orange-600 ring-2 ring-orange-400/80 ring-offset-2 shadow-md shadow-orange-500/25"
+                          : "bg-gray-900 text-white hover:bg-gray-800"
+                      }`}
                     >
                       <Clock className="w-3.5 h-3.5" />
                       <span>Update Manually</span>
@@ -243,7 +321,11 @@ export function TrackingAlertModal({
                       type="button"
                       onClick={() => onSnooze(alert.snoozeKey)}
                       disabled={Boolean(syncingId)}
-                      className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-gray-100 text-gray-700 hover:bg-gray-200 transition-colors disabled:opacity-50 cursor-pointer"
+                      className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition-all disabled:opacity-50 cursor-pointer ${
+                        highlightChoices
+                          ? "bg-amber-100 text-amber-950 border border-amber-400 hover:bg-amber-200 ring-2 ring-amber-300/80 ring-offset-2 shadow-sm"
+                          : "bg-gray-100 text-gray-700 hover:bg-gray-200"
+                      }`}
                     >
                       <BellOff className="w-3.5 h-3.5" />
                       <span>Snooze 24h</span>

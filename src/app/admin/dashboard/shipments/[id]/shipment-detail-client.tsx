@@ -1,6 +1,7 @@
 "use client";
 
 import { isCancelledOrReturnedStatus } from '@/lib/courier/normalization';
+import { translateCarrierCheckpointText } from '@/lib/courier/checkpoint-translation';
 import { getTrackingMode, getTrackingMoreCode, normalizeServiceSlug } from '@/lib/courier/registry';
 import {
   DEFAULT_TRACKING_ALERT_THRESHOLDS,
@@ -12,7 +13,7 @@ import {
   parseTrackingAlertThresholds,
   snoozeTrackingAlertKey,
 } from '@/lib/courier/tracking-alerts';
-import { TrackingAlertModal } from '@/components/admin/TrackingAlertModal';
+import { TrackingAlertModal, RetrySyncResult } from '@/components/admin/TrackingAlertModal';
 import { ProfitDecisionModal } from '@/components/admin/ProfitDecisionModal';
 import { SettingsService } from '@/lib/settings-service';
 
@@ -27,7 +28,7 @@ import {
   toBusinessTimeInput,
   toBusinessDateInput,
 } from '@/lib/datetime';
-import { ArrowLeft, Save, MapPin, Clock, Copy, ArchiveRestore, Trash2, Truck, Plane, CheckCircle2, RefreshCw, Share2, Edit3, RotateCcw, X, Check, Sparkles, AlertTriangle } from "lucide-react";
+import { ArrowLeft, Save, MapPin, Clock, Copy, ArchiveRestore, Trash2, Truck, Plane, CheckCircle2, RefreshCw, Share2, Edit3, RotateCcw, X, Check, Sparkles, AlertTriangle, BellOff } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { PremiumSelect } from "@/components/ui/PremiumSelect";
 import { PremiumDatePicker } from "@/components/ui/PremiumDatePicker";
@@ -184,7 +185,7 @@ function getShareableStatus(shipment: {
     status: latest.status,
     location,
     occurredAt: `${date}T${time}:00`,
-    note: latest.note || undefined,
+    note: latest.note ? translateCarrierCheckpointText(latest.note) : undefined,
   };
 }
 
@@ -242,6 +243,11 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
   const [snoozedKeys, setSnoozedKeys] = useState<Set<string>>(() => new Set());
   const [alertsReady, setAlertsReady] = useState(false);
   const [alertModalOpen, setAlertModalOpen] = useState(false);
+  const [noUpdatesPrompt, setNoUpdatesPrompt] = useState<{
+    statusText: string;
+    skipped?: boolean;
+    reason?: string;
+  } | null>(null);
   const hasAutoOpenedAlertRef = useRef(false);
 
   // Profit confirmation dialog state (Returned / Cancelled)
@@ -1238,25 +1244,31 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
     }
   };
 
-  const executeSyncTracking = async (rethrowOnError = false) => {
-    if (syncingRef.current || syncing) return;
+  const executeSyncTracking = async (
+    options: { rethrowOnError?: boolean; fromModal?: boolean } = {}
+  ): Promise<RetrySyncResult | undefined> => {
+    const { rethrowOnError = false, fromModal = false } = options;
+    if (syncingRef.current || syncing) return undefined;
     if (!canSyncCourierTracking) {
       const msg = 'Sync tracking is only supported for Delhivery and TrackingMore-enabled shipments.';
       setError(msg);
       if (rethrowOnError) throw new Error(msg);
-      return;
+      return undefined;
     }
     if (!shipment.official_tracking_id) {
       const msg = 'Cannot sync tracking: No official tracking ID (AWB/LR) assigned to this shipment.';
       setError(msg);
       if (rethrowOnError) throw new Error(msg);
-      return;
+      return undefined;
     }
 
     syncingRef.current = true;
     setSyncing(true);
     setError('');
     setSuccess('');
+    if (!fromModal) {
+      setNoUpdatesPrompt(null);
+    }
 
     let syncResult: any = null;
     try {
@@ -1269,30 +1281,62 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
       syncingRef.current = false;
       setSyncing(false);
       if (rethrowOnError) throw err instanceof Error ? err : new Error(msg);
-      return;
+      return undefined;
     }
 
-    const statusText = syncResult?.current_status || 'Updated';
-    const eventCount = syncResult?.new_events ?? 0;
-    const successMsg = syncResult?.skipped && syncResult?.reason
-      ? `Tracking sync skipped: ${syncResult.reason}`
-      : `Tracking synced successfully: ${statusText} (${eventCount} update${eventCount === 1 ? '' : 's'} recorded)`;
-    setSuccess(successMsg);
+    const statusText = syncResult?.current_status || shipment.current_status || 'Updated';
+    const eventCount = Number(syncResult?.new_events ?? 0);
+    const isSkipped = Boolean(syncResult?.skipped);
+    const reason = typeof syncResult?.reason === 'string' ? syncResult.reason : undefined;
+    const hasNewUpdates = !isSkipped && eventCount > 0;
+    const successMsg = hasNewUpdates
+      ? `Tracking synced successfully: ${statusText} (${eventCount} update${eventCount === 1 ? '' : 's'} recorded)`
+      : '';
 
     try {
       await refreshData(true);
-      setSuccess(successMsg);
+      if (!fromModal) {
+        if (hasNewUpdates) {
+          setSuccess(successMsg);
+          setNoUpdatesPrompt(null);
+        } else {
+          setSuccess('');
+          setNoUpdatesPrompt({ statusText, skipped: isSkipped, reason });
+        }
+      }
       notifyShipmentsChanged();
     } catch (refreshErr: any) {
       console.error('[Refresh Error after Sync]', refreshErr);
-      setError('Tracking synced successfully, but the page could not refresh automatically. Please refresh manually.');
+      setError('Tracking synced, but the page could not refresh automatically. Please refresh manually.');
     } finally {
       syncingRef.current = false;
       setSyncing(false);
     }
+
+    return {
+      new_events: eventCount,
+      current_status: statusText,
+      skipped: isSkipped,
+      reason,
+    };
   };
 
-  const handleSyncTracking = () => executeSyncTracking(false);
+  const handleSyncTracking = () => executeSyncTracking({ rethrowOnError: false, fromModal: false });
+
+  const handlePromptUpdateManually = () => {
+    setNoUpdatesPrompt(null);
+    setTimeout(() => {
+      updateStatusRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 100);
+  };
+
+  const handlePromptSnooze24h = () => {
+    const snoozeKey = shipmentAlert?.snoozeKey || `shipment:${shipment.id}`;
+    snoozeTrackingAlertKey(snoozeKey, undefined, shipment.id);
+    setSnoozedKeys(getSnoozedAlertKeys());
+    setNoUpdatesPrompt(null);
+    setSuccess('Tracking alerts snoozed for 24 hours.');
+  };
 
   const handleCopy = (textToCopy: string, label: string) => {
     if (!textToCopy) return;
@@ -1496,6 +1540,55 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
               Undo Update
             </button>
           )}
+        </div>
+      )}
+
+      {noUpdatesPrompt && (
+        <div
+          role="status"
+          className="p-4 sm:p-5 rounded-2xl bg-amber-50/95 text-amber-950 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-2xs"
+        >
+          <div className="flex items-start gap-3 min-w-0">
+            <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+            <div className="space-y-0.5 min-w-0">
+              <p className="text-sm font-bold text-amber-950">
+                No new updates found for {shipment.tracking_id}
+              </p>
+              <p className="text-xs sm:text-sm text-amber-800">
+                {noUpdatesPrompt.skipped && noUpdatesPrompt.reason
+                  ? `Sync skipped (${noUpdatesPrompt.reason}). `
+                  : `Synced with courier API — status is still ${noUpdatesPrompt.statusText}. `}
+                Do you want to update manually or snooze for 24 hours?
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handlePromptUpdateManually}
+              className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-xl bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold ring-2 ring-orange-400/80 ring-offset-1 shadow-md shadow-orange-500/25 transition-all cursor-pointer"
+            >
+              <Clock className="w-3.5 h-3.5" />
+              <span>Update Manually</span>
+            </button>
+            <button
+              type="button"
+              onClick={handlePromptSnooze24h}
+              className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-950 border border-amber-400 text-xs font-semibold ring-2 ring-amber-300/80 ring-offset-1 shadow-sm transition-all cursor-pointer"
+            >
+              <BellOff className="w-3.5 h-3.5" />
+              <span>Snooze 24h</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setNoUpdatesPrompt(null)}
+              aria-label="Dismiss no updates prompt"
+              className="inline-flex items-center justify-center h-9 w-9 rounded-xl text-amber-700 hover:bg-amber-100/80 transition-colors cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -2264,7 +2357,7 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
                             </div>
                             {event.note && (
                               <p className="mt-2 text-xs text-gray-600 bg-gray-50 p-2.5 rounded-lg border border-gray-100 leading-relaxed">
-                                "{event.note}"
+                                "{translateCarrierCheckpointText(event.note)}"
                               </p>
                             )}
                           </div>
@@ -2396,9 +2489,10 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
         open={alertModalOpen}
         alerts={shipmentAlert ? [shipmentAlert] : []}
         hasSnoozedAlerts={Boolean(shipmentAlert && isTrackingAlertSnoozed(shipmentAlert, snoozedKeys))}
+        externalNoUpdatesIds={noUpdatesPrompt ? [shipment.id] : undefined}
         onClose={() => setAlertModalOpen(false)}
         onRetrySync={async () => {
-          await executeSyncTracking(true);
+          return executeSyncTracking({ rethrowOnError: true, fromModal: true });
         }}
         onChangeCarrier={() => {
           setAlertModalOpen(false);

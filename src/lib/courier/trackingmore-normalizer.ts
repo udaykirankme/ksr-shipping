@@ -11,10 +11,20 @@ function classifyRoutineCheckpointText(combined: string): KSRTrackingStatus | st
 
   if (
     !hasCompletedPickup &&
+    (combined.includes('available for pickup') ||
+      combined.includes('ready for pickup') ||
+      combined.includes('awaiting pickup') ||
+      combined.includes('arrived at hub') ||
+      combined.includes('at hub') ||
+      combined.includes('arrived at destination') ||
+      combined.includes('reached destination'))
+  ) {
+    return 'At Hub';
+  }
+  if (
+    !hasCompletedPickup &&
     (combined.includes('not picked') ||
       combined.includes('not_picked') ||
-      combined.includes('awaiting pickup') ||
-      combined.includes('ready for pickup') ||
       combined.includes('pickup cancel') ||
       combined.includes('pick up cancel') ||
       combined.includes('pickup_cancel'))
@@ -34,6 +44,7 @@ function classifyRoutineCheckpointText(combined: string): KSRTrackingStatus | st
   }
   if (
     hasCompletedPickup ||
+    combined.includes('handed over to') ||
     combined.includes('pick up') ||
     combined.includes('pickup')
   ) {
@@ -47,14 +58,6 @@ function classifyRoutineCheckpointText(combined: string): KSRTrackingStatus | st
     combined.includes('on vehicle for delivery')
   ) {
     return 'Out For Delivery';
-  }
-  if (
-    combined.includes('arrived at hub') ||
-    combined.includes('at hub') ||
-    combined.includes('arrived at destination') ||
-    combined.includes('reached destination')
-  ) {
-    return 'At Hub';
   }
   if (
     (combined.includes('booked') ||
@@ -151,6 +154,12 @@ function hasExplicitDeliveryText(detailLower: string): boolean {
     /\bofd\b/i.test(detailLower) ||
     detailLower.includes('undeliver') ||
     detailLower.includes('not delivered') ||
+    detailLower.includes('could not be delivered') ||
+    detailLower.includes('unable to deliver') ||
+    detailLower.includes('will be delivered') ||
+    detailLower.includes('expected to be delivered') ||
+    detailLower.includes('to be delivered') ||
+    detailLower.includes('estimated delivery') ||
     detailLower.includes('attempt') ||
     detailLower.includes('failed') ||
     detailLower.includes('return') ||
@@ -184,7 +193,9 @@ function isScheduledForDeliveryText(textLower: string): boolean {
     /\bscheduled\s+for\s+delivery\b/i.test(textLower) ||
     /\bschedule\s+for\s+delivery\b/i.test(textLower) ||
     /\bdelivery\s+scheduled\b/i.test(textLower) ||
-    /\bscheduled\s+delivery\b/i.test(textLower)
+    /\bscheduled\s+delivery\b/i.test(textLower) ||
+    /\bestimated\s+delivery\b/i.test(textLower) ||
+    /\bdelivery\s+window\b/i.test(textLower)
   );
 }
 
@@ -442,9 +453,23 @@ export function mapTrackingMoreStatus(
         combined.includes('departed') ||
         combined.includes('arrived') ||
         combined.includes('dispatched') ||
-        combined.includes('received')
+        combined.includes('received') ||
+        combined.includes('delay') ||
+        combined.includes('rescheduled') ||
+        combined.includes('forwarded')
       ) {
         return 'In Transit';
+      }
+      if (
+        combined.includes('unsuccessful') ||
+        combined.includes('not available') ||
+        combined.includes('refused') ||
+        combined.includes('address not found') ||
+        combined.includes('incorrect') ||
+        combined.includes('incomplete') ||
+        combined.includes('damaged')
+      ) {
+        return 'Delivery Exception';
       }
       return 'Shipment Created';
     }

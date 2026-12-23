@@ -1074,8 +1074,15 @@ const handleStatusFilterChange = (val: string) => {
         hasSnoozedAlerts={hasSnoozedTrackingAlerts}
         onClose={() => setAlertModalOpen(false)}
         onRetrySync={async (shipmentId) => {
-          await shipmentService.syncTracking(shipmentId);
+          const res = (await shipmentService.syncTracking(shipmentId)) as any;
+          const syncResult = res?.data || res;
           await Promise.all([loadTrackingAlerts(false), handleRefresh()]);
+          return {
+            new_events: Number(syncResult?.new_events ?? 0),
+            current_status: syncResult?.current_status,
+            skipped: Boolean(syncResult?.skipped),
+            reason: typeof syncResult?.reason === 'string' ? syncResult.reason : undefined,
+          };
         }}
         onChangeCarrier={(alert) => {
           setAlertModalOpen(false);
