@@ -15,7 +15,6 @@ import { formatDateToYYYYMMDD, formatIndianNumberString } from "@/lib/format";
 import { toBusinessTimeInput } from "@/lib/datetime";
 import {
   sanitizeMobileNumberInput,
-  normalizePhoneForDomesticSwitch,
   validateMobileNumber,
 } from '@/lib/phone';
 import { normalizeCustomerMobile } from '@/lib/customer-identity';
@@ -1155,14 +1154,8 @@ export default function NewShipmentPage() {
                         ...prev,
                         shipment_type: value,
                         medium: value === 'International' ? 'Air' : prev.medium,
-                        sender_phone:
-                          value === 'Domestic'
-                            ? normalizePhoneForDomesticSwitch(prev.sender_phone)
-                            : prev.sender_phone,
-                        receiver_phone:
-                          value === 'Domestic'
-                            ? normalizePhoneForDomesticSwitch(prev.receiver_phone)
-                            : prev.receiver_phone,
+                        sender_phone: sanitizeMobileNumberInput(prev.sender_phone, value),
+                        receiver_phone: sanitizeMobileNumberInput(prev.receiver_phone, value),
                       }));
                     }}
                     options={[
@@ -1360,8 +1353,8 @@ export default function NewShipmentPage() {
                         required
                         type="tel"
                         autoComplete="off"
-                        inputMode={formData.shipment_type === 'Domestic' ? 'numeric' : 'tel'}
-                        maxLength={formData.shipment_type === 'Domestic' ? 10 : 16}
+                        inputMode="tel"
+                        maxLength={16}
                         name="sender_phone"
                         value={formData.sender_phone}
                         onFocus={() => setActiveAutocompleteField('sender_phone')}
@@ -1453,8 +1446,8 @@ export default function NewShipmentPage() {
                         required
                         type="tel"
                         autoComplete="off"
-                        inputMode={formData.shipment_type === 'Domestic' ? 'numeric' : 'tel'}
-                        maxLength={formData.shipment_type === 'Domestic' ? 10 : 16}
+                        inputMode="tel"
+                        maxLength={16}
                         name="receiver_phone"
                         value={formData.receiver_phone}
                         onFocus={() => setActiveRecipientField('receiver_phone')}

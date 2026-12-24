@@ -36,7 +36,6 @@ import { PremiumTimePicker } from "@/components/ui/PremiumTimePicker";
 import { ServicesApi, ServiceThroughApi, ServiceItem } from '@/lib/services-api';
 import {
   sanitizeMobileNumberInput,
-  normalizePhoneForDomesticSwitch,
   validateMobileNumber,
 } from '@/lib/phone';
 import {
@@ -691,14 +690,14 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
     }
 
     const effectiveShipmentType = formData.shipment_type || shipment?.shipment_type || 'Domestic';
-    const normalizedSenderPhone =
-      effectiveShipmentType === 'Domestic'
-        ? normalizePhoneForDomesticSwitch(String(formData.sender_phone || ''))
-        : sanitizeMobileNumberInput(String(formData.sender_phone || ''), effectiveShipmentType);
-    const normalizedReceiverPhone =
-      effectiveShipmentType === 'Domestic'
-        ? normalizePhoneForDomesticSwitch(String(formData.receiver_phone || ''))
-        : sanitizeMobileNumberInput(String(formData.receiver_phone || ''), effectiveShipmentType);
+    const normalizedSenderPhone = sanitizeMobileNumberInput(
+      String(formData.sender_phone || ''),
+      effectiveShipmentType,
+    );
+    const normalizedReceiverPhone = sanitizeMobileNumberInput(
+      String(formData.receiver_phone || ''),
+      effectiveShipmentType,
+    );
 
     const senderPhoneError = validateMobileNumber(
       normalizedSenderPhone,
@@ -1655,14 +1654,8 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
                         ...prev,
                         shipment_type: value,
                         medium: value === 'International' ? 'Air' : prev.medium,
-                        sender_phone:
-                          value === 'Domestic'
-                            ? normalizePhoneForDomesticSwitch(String(prev.sender_phone || ''))
-                            : prev.sender_phone,
-                        receiver_phone:
-                          value === 'Domestic'
-                            ? normalizePhoneForDomesticSwitch(String(prev.receiver_phone || ''))
-                            : prev.receiver_phone,
+                        sender_phone: sanitizeMobileNumberInput(String(prev.sender_phone || ''), value),
+                        receiver_phone: sanitizeMobileNumberInput(String(prev.receiver_phone || ''), value),
                       }));
                     }}
                     options={[
@@ -1904,9 +1897,9 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
                     <input
                       required
                       type="tel"
-                      inputMode={(formData.shipment_type || shipment?.shipment_type) === 'Domestic' ? 'numeric' : 'tel'}
-                      maxLength={(formData.shipment_type || shipment?.shipment_type) === 'Domestic' ? 10 : 16}
-                      placeholder={(formData.shipment_type || shipment?.shipment_type) === 'Domestic' ? '10-digit mobile number' : 'Mobile number'}
+                      inputMode="tel"
+                      maxLength={16}
+                      placeholder="Mobile number"
                       name="sender_phone"
                       value={formData.sender_phone || ''}
                       onChange={handleChange}
@@ -1934,9 +1927,9 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
                     <input
                       required
                       type="tel"
-                      inputMode={(formData.shipment_type || shipment?.shipment_type) === 'Domestic' ? 'numeric' : 'tel'}
-                      maxLength={(formData.shipment_type || shipment?.shipment_type) === 'Domestic' ? 10 : 16}
-                      placeholder={(formData.shipment_type || shipment?.shipment_type) === 'Domestic' ? '10-digit mobile number' : 'Mobile number'}
+                      inputMode="tel"
+                      maxLength={16}
+                      placeholder="Mobile number"
                       name="receiver_phone"
                       value={formData.receiver_phone || ''}
                       onChange={handleChange}

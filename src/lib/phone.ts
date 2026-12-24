@@ -1,5 +1,5 @@
 export function isDomesticMobileRule(shipmentType?: string | null): boolean {
-  return shipmentType === 'Domestic' || shipmentType === 'Packing';
+  return shipmentType === 'Packing';
 }
 
 export function stripPhoneSeparators(value: string): string {
@@ -8,8 +8,8 @@ export function stripPhoneSeparators(value: string): string {
 
 /**
  * Strips non-mobile characters while typing or pasting.
- * Domestic/Packing: numeric digits only, max 10 digits.
- * International/unspecified: optional leading '+' followed by up to 15 digits.
+ * Packing: numeric digits only, max 10 digits.
+ * Shipments (Domestic/International/unspecified): optional leading '+' followed by up to 15 digits.
  */
 export function sanitizeMobileNumberInput(
   value: string,
@@ -28,7 +28,7 @@ export function sanitizeMobileNumberInput(
 }
 
 /**
- * Converts a pre-entered phone value when switching Shipment Type to Domestic.
+ * Converts a pre-entered phone value when switching to strict 10-digit domestic mode.
  * Preserves the 10-digit Indian mobile part if prefixed with 91/+91.
  */
 export function normalizePhoneForDomesticSwitch(value: string): string {
@@ -41,8 +41,8 @@ export function normalizePhoneForDomesticSwitch(value: string): string {
 }
 
 /**
- * Validates a mobile number string against Domestic (10 digits) or
- * International (7-15 digits with optional leading '+') rules.
+ * Validates a mobile number string against Packing (10 digits) or
+ * Shipment (7-15 digits with optional leading '+' for Domestic & International) rules.
  * Returns an error message string, or null when valid.
  */
 export function validateMobileNumber(

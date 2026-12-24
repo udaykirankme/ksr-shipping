@@ -1110,26 +1110,41 @@ export function buildMatterSheetStyles(m: MatterTierMetrics): string {
       background: linear-gradient(90deg, #FF6A00 0%, #EA580C 100%);
       color: #ffffff;
       border-radius: 8px;
-      padding: ${m.tier === 'Dense' ? '5px 10px' : '7px 12px'};
+      padding: ${m.tier === 'Dense' ? '6px 10px' : m.tier === 'Compact' ? '8px 12px' : '9px 14px'};
       display: flex;
       justify-content: space-between;
       align-items: center;
+      flex-wrap: wrap;
       gap: 10px;
       margin-bottom: ${m.sectionGapPx}px;
     }
     .matter-route-title {
-      font-size: ${m.tier === 'Dense' ? 11.5 : m.tier === 'Compact' ? 12.5 : 13.5}px;
-      font-weight: 800;
+      font-size: ${m.tier === 'Dense' ? 13 : m.tier === 'Compact' ? 15 : 16.5}px;
+      font-weight: 900;
       letter-spacing: 0.03em;
       text-transform: uppercase;
+      line-height: 1.3;
+    }
+    .matter-route-highlight {
+      display: inline-block;
+      background: #ffffff;
+      color: #9A3412;
+      border: 1.5px solid #FED7AA;
+      border-radius: 6px;
+      padding: ${m.tier === 'Dense' ? '0px 6px' : '1px 9px'};
+      margin: 0 3px;
+      font-weight: 900;
+      letter-spacing: 0.04em;
     }
     .matter-service-pill {
-      background: rgba(255, 255, 255, 0.18);
-      border: 1px solid rgba(255, 255, 255, 0.35);
-      padding: 2px 8px;
+      background: #FFF7ED;
+      color: #9A3412;
+      border: 1.5px solid #ffffff;
+      padding: ${m.tier === 'Dense' ? '2px 8px' : '3px 11px'};
       border-radius: 999px;
-      font-size: ${Math.max(8, m.baseFontPx - 2)}px;
-      font-weight: 700;
+      font-size: ${m.tier === 'Dense' ? 10.5 : m.tier === 'Compact' ? 12 : 13.5}px;
+      font-weight: 900;
+      letter-spacing: 0.04em;
       white-space: nowrap;
       text-transform: uppercase;
     }
@@ -1173,15 +1188,20 @@ export function buildMatterSheetStyles(m: MatterTierMetrics): string {
     }
     .matter-kpi-strip {
       display: grid;
-      grid-template-columns: repeat(4, 1fr);
+      grid-template-columns: 0.85fr 1.15fr 1.15fr 0.95fr;
       gap: ${Math.max(5, m.sectionGapPx - 4)}px;
-      margin-bottom: ${m.sectionGapPx}px;
+      margin-bottom: ${Math.max(5, m.sectionGapPx - 4)}px;
     }
     .matter-kpi-cell {
       background: #FFF7F0;
       border: 1px solid #FED7AA;
       border-radius: 7px;
       padding: ${m.tier === 'Dense' ? '4px 7px' : '6px 9px'};
+    }
+    .matter-kpi-highlight {
+      background: #FFEDD5;
+      border: 1.5px solid #EA580C;
+      box-shadow: inset 3px 0 0 #EA580C;
     }
     .matter-kpi-label {
       font-size: ${Math.max(7.5, m.baseFontPx - 3)}px;
@@ -1190,12 +1210,60 @@ export function buildMatterSheetStyles(m: MatterTierMetrics): string {
       letter-spacing: 0.05em;
       color: #9A3412;
     }
+    .matter-kpi-highlight .matter-kpi-label {
+      font-size: ${m.tier === 'Dense' ? 8 : m.tier === 'Compact' ? 9 : 9.5}px;
+      font-weight: 900;
+      color: #9A3412;
+    }
     .matter-kpi-val {
-      font-size: ${m.baseFontPx + 1.5}px;
+      font-size: ${m.baseFontPx + 2}px;
       font-weight: 800;
       color: #111827;
       font-variant-numeric: tabular-nums;
       margin-top: 1px;
+    }
+    .matter-kpi-highlight .matter-kpi-val {
+      font-size: ${m.tier === 'Dense' ? 13.5 : m.tier === 'Compact' ? 15.5 : 17.5}px;
+      font-weight: 900;
+      color: #111827;
+      line-height: 1.15;
+    }
+    .matter-dims-banner {
+      background: #FFEDD5;
+      border: 1.5px solid #EA580C;
+      box-shadow: inset 3px 0 0 #EA580C;
+      border-radius: 7px;
+      padding: ${m.tier === 'Dense' ? '4px 8px' : '5px 10px'};
+      margin-bottom: ${m.sectionGapPx}px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .matter-dims-label {
+      font-size: ${m.tier === 'Dense' ? 8.5 : m.tier === 'Compact' ? 9.5 : 10.5}px;
+      font-weight: 900;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: #9A3412;
+      white-space: nowrap;
+    }
+    .matter-dims-chip {
+      background: #ffffff;
+      border: 1.5px solid #FB923C;
+      border-radius: 5px;
+      padding: ${m.tier === 'Dense' ? '1px 6px' : '2px 8px'};
+      font-size: ${m.tier === 'Dense' ? 11 : m.tier === 'Compact' ? 12.5 : 14}px;
+      font-weight: 900;
+      color: #111827;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .matter-dims-box-prefix {
+      color: #C2410C;
+      font-size: 0.8em;
+      font-weight: 800;
+      margin-right: 4px;
     }
     .matter-boxes-grid {
       display: grid;
@@ -1212,24 +1280,54 @@ export function buildMatterSheetStyles(m: MatterTierMetrics): string {
     .matter-box-header {
       background: #FFF2E6;
       border-bottom: 1px solid #FED7AA;
-      padding: ${m.tier === 'Dense' ? '4px 7px' : '5px 9px'};
+      padding: ${m.tier === 'Dense' ? '5px 7px' : '6px 9px'};
       display: flex;
       flex-wrap: wrap;
       justify-content: space-between;
       align-items: center;
-      gap: 4px;
+      gap: 6px;
     }
     .matter-box-title {
-      font-weight: 800;
+      font-weight: 900;
       color: #9A3412;
-      font-size: ${m.tableFontPx + 0.5}px;
+      font-size: ${m.tier === 'Dense' ? 10.5 : m.tier === 'Compact' ? 11.5 : 12.5}px;
       letter-spacing: 0.04em;
     }
     .matter-box-specs {
-      font-size: ${Math.max(8, m.tableFontPx - 1)}px;
-      color: #374151;
-      font-weight: 600;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px;
       font-variant-numeric: tabular-nums;
+    }
+    .matter-spec-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      background: rgba(255, 255, 255, 0.72);
+      border: 1px solid #FDBA74;
+      color: #4B5563;
+      border-radius: 5px;
+      padding: ${m.tier === 'Dense' ? '1px 5px' : '2px 7px'};
+      font-size: ${m.tier === 'Dense' ? 8.5 : m.tier === 'Compact' ? 9.5 : 10.5}px;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+    .matter-spec-badge strong {
+      color: #111827;
+      font-weight: 800;
+    }
+    .matter-spec-highlight {
+      background: #ffffff;
+      border: 1.5px solid #EA580C;
+      color: #9A3412;
+      font-size: ${m.tier === 'Dense' ? 9.5 : m.tier === 'Compact' ? 11 : 12}px;
+      font-weight: 800;
+    }
+    .matter-spec-highlight strong {
+      color: #111827;
+      font-weight: 900;
+      font-size: 1.06em;
     }
     .matter-split-tables {
       display: grid;
@@ -1319,13 +1417,13 @@ export function buildMatterSheetInnerHtml(
   const totals = calcTotalWeights(state.boxes);
   const country = (state.destinationCountry || '').trim().toUpperCase();
   const service = (state.service || '').trim().toUpperCase();
-  const routeTitle =
+  const routeTitleHtml =
     country && service
-      ? `PACKAGE TO ${country} BY ${service}`
+      ? `PACKAGE TO <span class="matter-route-highlight">${escapeMatterHtml(country)}</span> BY <span class="matter-route-highlight">${escapeMatterHtml(service)}</span>`
       : country
-      ? `PACKAGE TO ${country}`
+      ? `PACKAGE TO <span class="matter-route-highlight">${escapeMatterHtml(country)}</span>`
       : service
-      ? `PACKAGE BY ${service}`
+      ? `PACKAGE BY <span class="matter-route-highlight">${escapeMatterHtml(service)}</span>`
       : 'PACKAGE MATTER';
   const servicePillHtml = service
     ? `<div class="matter-service-pill">SERVICE: ${escapeMatterHtml(service)}</div>`
@@ -1339,13 +1437,25 @@ export function buildMatterSheetInnerHtml(
   const senderPhone = (state.senderPhone || '—').trim();
   const dispatchLine = (state.ksrDispatchLine || DEFAULT_KSR_DISPATCH_LINE).trim();
 
+  const dimsChipsHtml: string[] = [];
+
   const boxesHtml = state.boxes
     .map((box, boxIdx) => {
       const w = calcBoxWeights(box);
       const validItems = getNormalizedBoxItems(box);
       const dimsText = w.hasDimensions
         ? `${w.lengthCm}×${w.breadthCm}×${w.heightCm} cm`
-        : 'Dims: —';
+        : '—';
+
+      if (w.hasDimensions) {
+        const prefix =
+          state.boxes.length > 1
+            ? `<span class="matter-dims-box-prefix">${escapeMatterHtml(box.label || `BOX ${boxIdx + 1}`)}:</span>`
+            : '';
+        dimsChipsHtml.push(
+          `<span class="matter-dims-chip">${prefix}${escapeMatterHtml(dimsText)}</span>`
+        );
+      }
 
       let tableContentHtml = '';
       if (metrics.splitSingleLongBox && validItems.length > 10) {
@@ -1366,15 +1476,26 @@ export function buildMatterSheetInnerHtml(
         <div class="matter-box-card">
           <div class="matter-box-header">
             <span class="matter-box-title">${escapeMatterHtml(box.label || `BOX ${boxIdx + 1}`)}</span>
-            <span class="matter-box-specs">
-              Net: ${w.actualKg} kg &nbsp;|&nbsp; ${escapeMatterHtml(dimsText)} &nbsp;|&nbsp; Vol: ${w.volumetricKg} kg &nbsp;|&nbsp; Chg: ${w.chargeableKg} kg
-            </span>
+            <div class="matter-box-specs">
+              <span class="matter-spec-badge matter-spec-highlight">ACTUAL: <strong>${w.actualKg} kg</strong></span>
+              <span class="matter-spec-badge matter-spec-highlight">DIMS: <strong>${escapeMatterHtml(dimsText)}</strong></span>
+              <span class="matter-spec-badge matter-spec-highlight">VOL: <strong>${w.volumetricKg} kg</strong></span>
+              <span class="matter-spec-badge">CHG: <strong>${w.chargeableKg} kg</strong></span>
+            </div>
           </div>
           ${tableContentHtml}
         </div>
       `;
     })
     .join('');
+
+  const dimsBannerHtml =
+    dimsChipsHtml.length > 0
+      ? `<div class="matter-dims-banner">
+          <span class="matter-dims-label">Dimensions (L×B×H):</span>
+          ${dimsChipsHtml.join('')}
+        </div>`
+      : '';
 
   return `
     <div class="matter-sheet">
@@ -1393,7 +1514,7 @@ export function buildMatterSheetInnerHtml(
       </div>
 
       <div class="matter-route-banner">
-        <div class="matter-route-title">${escapeMatterHtml(routeTitle)}</div>
+        <div class="matter-route-title">${routeTitleHtml}</div>
         ${servicePillHtml}
       </div>
 
@@ -1411,17 +1532,17 @@ export function buildMatterSheetInnerHtml(
         </div>
       </div>
 
-      <div class="matter-kpi-strip">
+      <div class="matter-kpi-strip"${dimsBannerHtml ? '' : ` style="margin-bottom: ${metrics.sectionGapPx}px;"`}>
         <div class="matter-kpi-cell">
           <div class="matter-kpi-label">Total Boxes</div>
           <div class="matter-kpi-val">${escapeMatterHtml(totals.boxesDisplay)}</div>
         </div>
-        <div class="matter-kpi-cell">
-          <div class="matter-kpi-label">Total Net Weight</div>
+        <div class="matter-kpi-cell matter-kpi-highlight">
+          <div class="matter-kpi-label">Actual Weight</div>
           <div class="matter-kpi-val">${totals.totalNetKg} kg</div>
         </div>
-        <div class="matter-kpi-cell">
-          <div class="matter-kpi-label">Total Volumetric</div>
+        <div class="matter-kpi-cell matter-kpi-highlight">
+          <div class="matter-kpi-label">Vol Weight</div>
           <div class="matter-kpi-val">${totals.totalVolumetricKg} kg</div>
         </div>
         <div class="matter-kpi-cell">
@@ -1429,6 +1550,8 @@ export function buildMatterSheetInnerHtml(
           <div class="matter-kpi-val">${totals.totalChargeableKg} kg</div>
         </div>
       </div>
+
+      ${dimsBannerHtml}
 
       <div class="matter-boxes-grid">${boxesHtml}</div>
     </div>
