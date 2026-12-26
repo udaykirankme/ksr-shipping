@@ -238,6 +238,7 @@ function hasExplicitReturnText(detailLower: string): boolean {
     /\brto\b/i.test(detailLower) ||
     detailLower.includes('return_to_') ||
     /\breturn(?:ed|ing)?\s+(?:back\s+)?to\s+(?:the\s+)?(?:origin|sender|shipper|consignor)\b/i.test(detailLower) ||
+    /\breturn(?:ed|ing)?\s+(?:due\s+to|by\s+(?:shipper|sender|courier|carrier)|shipment|parcel|package)\b/i.test(detailLower) ||
     /\breturn\s+(?:in\s+transit|in\s+progress|out\s+for\s+delivery|initiated|started)\b/i.test(detailLower) ||
     /^\s*return(?:ed|ing)?\s*$/i.test(detailLower)
   );

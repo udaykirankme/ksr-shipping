@@ -1,7 +1,23 @@
 import { prisma } from '@/lib/db';
 import type { Prisma } from '@prisma/client';
+import { isCancelledOrReturnedStatus } from '@/lib/courier/normalization';
 import { resolveTrackingMilestoneStage } from '@/lib/courier/stage-resolver';
 import { parseBusinessDateTime } from '@/lib/datetime';
+
+export const RETURNED_CANCELLED_FILTER_VALUE = 'Returned/Cancelled';
+
+export function isReturnedCancelledFilter(status?: string | null): boolean {
+  if (!status) return false;
+  const s = status.trim().toLowerCase();
+  return s === 'returned/cancelled' || s === 'cancelled/returned';
+}
+
+export const CANCELLED_RETURNED_STATUS_OR: Prisma.ShipmentWhereInput[] = [
+  { current_status: { contains: 'cancel', mode: 'insensitive' } },
+  { current_status: { contains: 'canceled', mode: 'insensitive' } },
+  { current_status: { contains: 'return', mode: 'insensitive' } },
+  { current_status: { startsWith: 'rto', mode: 'insensitive' } },
+];
 
 const DATE_ONLY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -146,6 +162,9 @@ export async function getShipmentsList(filters: ShipmentListFilters = {}) {
     });
 
     const matched = candidates.filter((shipment) => {
+      if (isCancelledOrReturnedStatus(shipment.current_status)) {
+        return false;
+      }
       const stage = resolveTrackingMilestoneStage(shipment);
       return requestedStage !== undefined ? stage === requestedStage : stage < 4;
     });
@@ -170,7 +189,14 @@ export async function getShipmentsList(filters: ShipmentListFilters = {}) {
     };
   }
 
-  if (filters.status) {
+  if (isReturnedCancelledFilter(filters.status)) {
+    const existingAnd = Array.isArray(where.AND)
+      ? where.AND
+      : where.AND
+        ? [where.AND]
+        : [];
+    where.AND = [...existingAnd, { OR: CANCELLED_RETURNED_STATUS_OR }];
+  } else if (filters.status) {
     where.current_status = filters.status;
   }
 

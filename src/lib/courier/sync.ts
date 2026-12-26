@@ -203,6 +203,8 @@ export async function syncTrackingCore(shipmentId: string, options?: SyncOptions
       Boolean(chronologicallyLatestEvent) &&
       latestRank >= 60 &&
       latestRank < 100 &&
+      (!isCancelledOrReturnedStatus(freshShipment.current_status) ||
+        isCancelledOrReturnedStatus(chronologicallyLatestEvent.status)) &&
       chronologicallyLatestEvent.status !== freshShipment.current_status;
     if (allowActiveRegressionTransition) {
       nextTargetEvent = chronologicallyLatestEvent;
@@ -225,6 +227,8 @@ export async function syncTrackingCore(shipmentId: string, options?: SyncOptions
       } else if (isCancelledOrReturnedStatus(freshShipment.current_status)) {
         updateData.profit_decision = null;
       }
+    } else if (isCancelledOrReturnedStatus(freshShipment.current_status) && !freshShipment.profit_decision) {
+      updateData.profit_decision = 'pending';
     }
 
     // Update location from the chronologically latest event if newer than maxDbDate or first sync

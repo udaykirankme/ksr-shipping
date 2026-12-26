@@ -14,7 +14,7 @@ import { BUSINESS_TIMEZONE } from "@/lib/datetime";
 import { useConfirm } from "@/components/ui/confirm-modal";
 import { NavigationProgress } from "@/components/ui/navigation-progress";
 import { cn } from "@/lib/utils";
-import { getNonDelhiveryMilestoneStage } from "@/lib/courier/normalization";
+import { getNonDelhiveryMilestoneStage, isCancelledOrReturnedStatus } from "@/lib/courier/normalization";
 import { TrackingAlertModal } from "@/components/admin/TrackingAlertModal";
 import {
   TrackingAlertItem,
@@ -106,6 +106,10 @@ export function ShipmentListClient({
     if (stage !== null && stage !== '') return `stage:${stage}`;
     if (!status) return '';
     if (status === 'Non-delivered') return 'Non-delivered';
+    if (status === 'Returned/Cancelled' || status === 'Cancelled/Returned') {
+      return 'Returned/Cancelled';
+    }
+    if (isCancelledOrReturnedStatus(status)) return 'Returned/Cancelled';
     if (status.startsWith('stage:')) return status;
     return `stage:${getNonDelhiveryMilestoneStage(status)}`;
   };
@@ -803,6 +807,7 @@ const handleStatusFilterChange = (val: string) => {
                 { label: 'Out for Delivery', value: 'stage:3' },
                 { label: 'Delivered', value: 'stage:4' },
                 { label: 'Non-delivered', value: 'Non-delivered' },
+                { label: 'Returned / Cancelled', value: 'Returned/Cancelled' },
               ]}
             />
           </div>

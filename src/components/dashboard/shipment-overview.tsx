@@ -89,14 +89,12 @@ export function ShipmentOverview({
   ];
 
   const cancelledReturnedHref = (() => {
+    const params = new URLSearchParams({ status: "Returned/Cancelled" });
     if (monthStartDate && monthEndDate) {
-      const params = new URLSearchParams({
-        startDate: monthStartDate,
-        endDate: monthEndDate,
-      });
-      return `/admin/dashboard/shipments?${params.toString()}`;
+      params.set("startDate", monthStartDate);
+      params.set("endDate", monthEndDate);
     }
-    return "/admin/dashboard/shipments";
+    return `/admin/dashboard/shipments?${params.toString()}`;
   })();
 
   return (

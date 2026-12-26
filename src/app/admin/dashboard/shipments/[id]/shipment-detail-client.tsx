@@ -615,6 +615,7 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
     try {
       sessionStorage.setItem('ksr_shipments_need_refresh', 'true');
       window.dispatchEvent(new CustomEvent('ksr-shipment-updated'));
+      window.dispatchEvent(new CustomEvent('ksr-alerts-updated'));
     } catch {}
     router.refresh();
   };
@@ -1507,8 +1508,22 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
             Delete
           </button>
           <Badge variant="outline" className={`inline-flex items-center h-8 sm:h-9 px-2.5 sm:px-3 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0
-            ${isDelivered ? 'bg-green-50 text-green-700 border-green-200' : 'bg-blue-50 text-blue-700 border-blue-200'}`}>
-            <span className={`w-2 h-2 rounded-full mr-2 shrink-0 ${isDelivered ? 'bg-green-500' : 'bg-blue-500 animate-pulse'}`}></span>
+            ${isDelivered
+              ? 'bg-green-50 text-green-700 border-green-200'
+              : isCancelledOrReturnedStatus(shipment.current_status)
+                ? shipment.current_status?.toLowerCase().includes('cancel')
+                  ? 'bg-red-50 text-red-700 border-red-200'
+                  : 'bg-purple-50 text-purple-700 border-purple-200'
+                : 'bg-blue-50 text-blue-700 border-blue-200'}`}>
+            <span className={`w-2 h-2 rounded-full mr-2 shrink-0 ${
+              isDelivered
+                ? 'bg-green-500'
+                : isCancelledOrReturnedStatus(shipment.current_status)
+                  ? shipment.current_status?.toLowerCase().includes('cancel')
+                    ? 'bg-red-500'
+                    : 'bg-purple-500 animate-pulse'
+                  : 'bg-blue-500 animate-pulse'
+            }`}></span>
             {shipment.current_status}
           </Badge>
         </div>
@@ -2293,8 +2308,9 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
                           <div>
                             <span className={`h-10 w-10 rounded-full flex items-center justify-center ring-4 ring-white shadow-sm
                               ${event.status === 'Delivered' ? 'bg-green-100 text-green-600' : 
-                                event.status === 'Cancelled' ? 'bg-red-100 text-red-600' :
-                                event.status === 'Returned' ? 'bg-purple-100 text-purple-600' :
+                                isCancelledOrReturnedStatus(event.status) ? (
+                                  event.status.toLowerCase().includes('cancel') ? 'bg-red-100 text-red-600' : 'bg-purple-100 text-purple-600'
+                                ) :
                                 'bg-blue-50 text-blue-500'}`}>
                               {event.status === 'Delivered' ? <CheckCircle2 className="w-5 h-5" /> : 
                                event.status === 'In Transit' ? <Truck className="w-5 h-5" /> : 

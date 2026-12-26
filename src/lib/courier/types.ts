@@ -7,9 +7,14 @@ export type KSRTrackingStatus =
   | 'In Transit' 
   | 'At Hub' 
   | 'Out For Delivery' 
+  | 'Return In Transit'
+  | 'Return at Hub'
+  | 'Return Out For Delivery'
   | 'Delivered' 
   | 'Cancelled' 
+  | 'Shipment Cancelled'
   | 'Returned'
+  | 'Returned to Origin'
   | 'RTO';
 
 export const STATUS_RANKS: Record<KSRTrackingStatus, number> = {
@@ -21,9 +26,14 @@ export const STATUS_RANKS: Record<KSRTrackingStatus, number> = {
   'In Transit': 60,
   'At Hub': 70,
   'Out For Delivery': 80,
+  'Return In Transit': 90,
+  'Return at Hub': 90,
+  'Return Out For Delivery': 95,
   'Delivered': 100,
   'Cancelled': 100,
+  'Shipment Cancelled': 100,
   'Returned': 100,
+  'Returned to Origin': 100,
   'RTO': 100,
 };
 
@@ -56,7 +66,39 @@ export function getStatusRank(status: string | null | undefined, note?: string |
     }
   }
 
-  // Delivery Exception / Undelivered / Delays are non-terminal operational holds (Rank 60)
+  // Terminal Cancellations & Terminal Returns (Rank 100) — evaluated BEFORE Delivery Exception / Delivered
+  if (
+    s === 'cancelled' ||
+    s === 'canceled' ||
+    s === 'shipment cancelled' ||
+    s === 'shipment canceled' ||
+    s === 'returned' ||
+    s === 'returned to origin' ||
+    s === 'rto' ||
+    s === 'rto delivered' ||
+    s === 'rto_delivered'
+  ) {
+    return 100;
+  }
+
+  // Active Return Out For Delivery (Rank 95 — outranks forward OFD and Return In Transit/Hub)
+  if (s === 'return out for delivery' || s === 'rto out for delivery') {
+    return 95;
+  }
+
+  // Active Return Journey (Rank 90 — outranks forward In Transit / At Hub / Out For Delivery)
+  if (
+    s === 'return in transit' ||
+    s === 'return at hub' ||
+    s.startsWith('return ') ||
+    s.startsWith('return_') ||
+    s.startsWith('rto ') ||
+    s.startsWith('rto_')
+  ) {
+    return 90;
+  }
+
+  // Delivery Exception / Undelivered / Delays / Damage are non-terminal operational holds (Rank 60)
   // Must be evaluated BEFORE Delivered so substrings like "delivery exception" or "delayed delivery"
   // never lock current_status at terminal Rank 100.
   if (
@@ -66,6 +108,15 @@ export function getStatusRank(status: string | null | undefined, note?: string |
     s.includes('undeliver') ||
     s.includes('attempt') ||
     s.includes('failed') ||
+    s.includes('damag') ||
+    s.includes('lost') ||
+    s.includes('miss') ||
+    s.includes('misplac') ||
+    s.includes('held') ||
+    s.includes('hold') ||
+    s.includes('reject') ||
+    s.includes('refus') ||
+    s.includes('investigat') ||
     n.includes('undeliver') ||
     n.includes('not delivered') ||
     n.includes('failed to deliver') ||
@@ -86,7 +137,9 @@ export function getStatusRank(status: string | null | undefined, note?: string |
       !s.includes('exception') &&
       !s.includes('delay') &&
       !s.includes('attempt') &&
-      !s.includes('fail')) ||
+      !s.includes('fail') &&
+      !s.includes('return') &&
+      !s.includes('rto')) ||
     (n.includes('delivered') &&
       !n.includes('out for delivery') &&
       !n.includes('ofd') &&
@@ -94,13 +147,10 @@ export function getStatusRank(status: string | null | undefined, note?: string |
       !n.includes('undeliver') &&
       !n.includes('not delivered') &&
       !n.includes('attempt') &&
-      !n.includes('fail'))
+      !n.includes('fail') &&
+      !n.includes('return') &&
+      !/\brto\b/.test(n))
   ) {
-    return 100;
-  }
-
-  // Terminal exception statuses
-  if (s === 'cancelled' || s === 'returned' || s === 'rto') {
     return 100;
   }
 

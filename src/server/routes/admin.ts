@@ -663,9 +663,33 @@ router.get('/shipments/export', async (req, res) => {
       where.is_active = true;
     }
 
-    if (status) {
-      if (status === 'Non-delivered') {
-        where.current_status = { not: 'Delivered' };
+    if (typeof status === 'string' && status) {
+      const statusLower = status.trim().toLowerCase();
+      if (statusLower === 'non-delivered') {
+        where.AND = [
+          { current_status: { not: 'Delivered' } },
+          {
+            NOT: {
+              OR: [
+                { current_status: { contains: 'cancel', mode: 'insensitive' } },
+                { current_status: { contains: 'canceled', mode: 'insensitive' } },
+                { current_status: { contains: 'return', mode: 'insensitive' } },
+                { current_status: { startsWith: 'rto', mode: 'insensitive' } },
+              ],
+            },
+          },
+        ];
+      } else if (statusLower === 'returned/cancelled' || statusLower === 'cancelled/returned') {
+        where.AND = [
+          {
+            OR: [
+              { current_status: { contains: 'cancel', mode: 'insensitive' } },
+              { current_status: { contains: 'canceled', mode: 'insensitive' } },
+              { current_status: { contains: 'return', mode: 'insensitive' } },
+              { current_status: { startsWith: 'rto', mode: 'insensitive' } },
+            ],
+          },
+        ];
       } else {
         where.current_status = status;
       }

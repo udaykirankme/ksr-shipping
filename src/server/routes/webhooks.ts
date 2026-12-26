@@ -240,9 +240,12 @@ export const processWebhookEventCore = async (
         isNewerOrEqual &&
         currentRank < 100 &&
         newRank >= 60 &&
+        (!isCancelledOrReturnedStatus(freshShipment.current_status) ||
+          isCancelledOrReturnedStatus(normalizedStatus)) &&
         normalizedStatus !== freshShipment.current_status
       ) {
         // Allow active non-delivered shipments to transition from Out For Delivery back to In Transit
+        // without letting generic In Transit scans overwrite a Return/Cancelled status.
         shouldUpdateStatus = true;
       }
 
@@ -259,6 +262,8 @@ export const processWebhookEventCore = async (
         } else if (isCancelledOrReturnedStatus(freshShipment.current_status)) {
           updateData.profit_decision = null;
         }
+      } else if (isCancelledOrReturnedStatus(freshShipment.current_status) && !freshShipment.profit_decision) {
+        updateData.profit_decision = 'pending';
       }
 
       if (isNewerOrEqual) {

@@ -350,6 +350,8 @@ export async function applyTrackingMoreUpdate(
         chronologicallyLatest !== null &&
         latestRank >= 60 &&
         latestRank < 100 &&
+        (!isCancelledOrReturnedStatus(freshShipment.current_status) ||
+          isCancelledOrReturnedStatus(chronologicallyLatest.status)) &&
         chronologicallyLatest.status !== freshShipment.current_status;
 
       if (allowLatestOperationalTransition && chronologicallyLatest) {
@@ -399,6 +401,9 @@ export async function applyTrackingMoreUpdate(
         } else if (isCancelledOrReturnedStatus(freshShipment.current_status)) {
           updateData.profit_decision = null;
         }
+      } else if (isCancelledOrReturnedStatus(freshShipment.current_status) && !freshShipment.profit_decision) {
+        updateData.profit_decision = 'pending';
+        hasMeaningfulChange = true;
       }
 
       if (
