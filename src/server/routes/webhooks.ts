@@ -59,14 +59,17 @@ const verifyWebhookAuth = (type: 'b2c' | 'b2b' | 'shadowfax') => {
       return res.status(401).json({ success: false, message: 'Unauthorized' });
     }
 
-    const cleanProvided = providedSecret.trim();
-    const cleanSecret = config.secret.trim();
+    const stripAuthScheme = (value: string) =>
+      value.trim().replace(/^["']|["']$/g, '').trim().replace(/^(?:Bearer|Token)\s+/i, '').trim();
+
+    const cleanProvided = providedSecret.trim().replace(/^["']|["']$/g, '').trim();
+    const cleanSecret = config.secret.trim().replace(/^["']|["']$/g, '').trim();
+    const bareProvided = stripAuthScheme(cleanProvided);
+    const bareSecret = stripAuthScheme(cleanSecret);
 
     const isMatch =
       cleanProvided === cleanSecret ||
-      cleanProvided.replace(/^(?:Bearer|Token)\s+/i, '') === cleanSecret ||
-      cleanProvided === `Bearer ${cleanSecret}` ||
-      cleanProvided === `Token ${cleanSecret}`;
+      (Boolean(bareSecret) && bareProvided === bareSecret);
 
     if (!isMatch) {
       console.warn(`[Webhook ${type}] Unauthorized attempt. Invalid or missing header: ${config.headerName}`);
@@ -93,12 +96,14 @@ export function extractShadowfaxWebhookFields(payload: any): {
   eventTimeStr?: string;
   eventCustomerUpdate?: string;
 } {
+  const rawAwb = payload?.awb_number ?? payload?.awb;
   const awb =
-    payload?.awb_number !== undefined && payload?.awb_number !== null
-      ? String(payload.awb_number).trim()
+    rawAwb !== undefined && rawAwb !== null
+      ? String(rawAwb).trim()
       : '';
+  const rawEvent = payload?.event ?? payload?.status_id;
   const eventStatusId =
-    payload?.event !== undefined && payload?.event !== null ? String(payload.event).trim() : '';
+    rawEvent !== undefined && rawEvent !== null ? String(rawEvent).trim() : '';
   const statusDisplay =
     payload?.status !== undefined && payload?.status !== null ? String(payload.status).trim() : '';
   const eventStatus = eventStatusId || statusDisplay;
@@ -115,7 +120,7 @@ export function extractShadowfaxWebhookFields(payload: any): {
     eventTimeStr = new Date(ms).toISOString();
   } else if (rawTs !== undefined && rawTs !== null) {
     const trimmedTs = String(rawTs).trim();
-    if (/^\d{10,13}$/.test(trimmedTs)) {
+    if (/^\d{10,13}(?:\.\d+)?$/.test(trimmedTs)) {
       const numTs = Number(trimmedTs);
       const ms = numTs < 1e12 ? numTs * 1000 : numTs;
       eventTimeStr = new Date(ms).toISOString();
@@ -222,6 +227,12 @@ export const processWebhookEventCore = async (
     }
 
     let occurredAt = parsedTimeStr ? new Date(parsedTimeStr) : new Date();
+    if (isNaN(occurredAt.getTime()) && eventTimeStr) {
+      const fallbackParsed = parseBusinessDateTime(String(eventTimeStr).trim());
+      if (fallbackParsed) {
+        occurredAt = fallbackParsed;
+      }
+    }
     const twentyFourHoursMs = 24 * 60 * 60 * 1000;
 
     if (
@@ -237,20 +248,30 @@ export const processWebhookEventCore = async (
     const timeUpperBound = new Date(occurredAt.getTime() + 5000);
 
     // 1. Load the shipment using the official tracking ID (AWB / LR)
-    const shipment = await prisma.shipment.findUnique({
-      where: { official_tracking_id: officialTrackingId },
-      select: {
-        id: true,
-        service: true,
-        current_status: true,
-        customer_update: true,
-        received_amount: true,
-        paid_amount: true,
-        miscellaneous_charges: true,
-        estimated_delivery: true,
-        num_packages: true,
-      }
+    const cleanTrackingId = officialTrackingId.trim();
+    const shipmentSelect = {
+      id: true,
+      service: true,
+      current_status: true,
+      customer_update: true,
+      received_amount: true,
+      paid_amount: true,
+      miscellaneous_charges: true,
+      estimated_delivery: true,
+      num_packages: true,
+    } as const;
+
+    let shipment = await prisma.shipment.findUnique({
+      where: { official_tracking_id: cleanTrackingId },
+      select: shipmentSelect,
     });
+
+    if (!shipment) {
+      shipment = await prisma.shipment.findFirst({
+        where: { official_tracking_id: { equals: cleanTrackingId, mode: 'insensitive' } },
+        select: shipmentSelect,
+      });
+    }
 
     if (!shipment) {
       console.info(`[Webhook] Received event for unknown shipment: ${officialTrackingId}. Leaving in PendingWebhookEvent.`);

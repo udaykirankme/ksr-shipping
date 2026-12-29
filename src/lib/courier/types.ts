@@ -213,6 +213,18 @@ export function getStatusRank(status: string | null | undefined, note?: string |
     return 20;
   }
 
+  // Out For Pickup / Pickup In Progress (Rank 15 — above Shipment Created/Manifested at 10, below Picked Up at 20)
+  if (
+    s === 'out for pickup' ||
+    s === 'out_for_pickup' ||
+    s === 'out for seller pickup' ||
+    s === 'out_for_seller_pickup' ||
+    s === 'pickup in progress' ||
+    n.includes('out for pickup')
+  ) {
+    return 15;
+  }
+
   return STATUS_RANKS[status as KSRTrackingStatus] || 0;
 }
 

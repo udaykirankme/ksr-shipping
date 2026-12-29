@@ -87,26 +87,36 @@ export function buildShadowfaxEventNote(
   statusDisplay: string | null | undefined,
   remarks: string | null | undefined
 ): string {
-  const cleanId = (statusId || '').trim().toLowerCase();
+  const rawId = (statusId || '').trim();
+  const cleanId = rawId.toLowerCase();
   const cleanDisplay = (statusDisplay || '').trim();
   const cleanRemarks = (remarks || '').trim();
+  const isSnakeCode = (v: string) => /^[a-z0-9_]+$/i.test(v) && v.includes('_');
 
-  if (cleanRemarks && cleanDisplay) {
+  const preferredLabel =
+    cleanDisplay && !isSnakeCode(cleanDisplay)
+      ? cleanDisplay
+      : rawId && !isSnakeCode(rawId)
+        ? rawId
+        : cleanDisplay || rawId;
+
+  if (cleanRemarks && preferredLabel) {
     const needsContext =
       cleanId === 'reopen_ndr' ||
       cleanId === 'lost' ||
       cleanId === 'cid' ||
+      cleanId === 'sid' ||
       cleanId === 'nc' ||
       cleanId === 'na' ||
       cleanId === 'on_hold';
-    if (needsContext && !cleanRemarks.toLowerCase().includes(cleanDisplay.toLowerCase())) {
-      return `${cleanDisplay} — ${cleanRemarks}`;
+    if (needsContext && !cleanRemarks.toLowerCase().includes(preferredLabel.toLowerCase())) {
+      return `${preferredLabel} — ${cleanRemarks}`;
     }
     return cleanRemarks;
   }
 
   if (cleanRemarks) return cleanRemarks;
-  if (cleanDisplay) return cleanDisplay;
+  if (preferredLabel) return preferredLabel;
   if (cleanId === 'reopen_ndr') return 'Reopen NDR - In Transit';
   if (cleanId === 'lost') return 'Lost';
   return cleanId || '';

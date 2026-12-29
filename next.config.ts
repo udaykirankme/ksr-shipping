@@ -28,9 +28,9 @@ const nextConfig: NextConfig = {
   async redirects() {
     return [
       {
-        // Match any path that does NOT start with 'api/webhooks/delhivery/b2c'
+        // Match any path that does NOT start with direct/webhook endpoints
         // The regex (.*) captures the entire path into the :path variable
-        source: '/:path((?!api/webhooks/delhivery/b2c).*)',
+        source: '/:path((?!api/webhooks/delhivery/b2c|api/webhooks/delhivery/b2b|api/webhooks/shadowfax|api/webhooks/trackingmore).*)',
         has: [
           {
             type: 'host',

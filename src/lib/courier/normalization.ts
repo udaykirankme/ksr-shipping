@@ -190,25 +190,61 @@ export function resolveExceptionDescription(
 
 const SHADOWFAX_STATUS_MAP: Record<string, KSRTrackingStatus | string> = {
   new: 'Shipment Created',
+  item_new: 'Shipment Created',
   assigned_for_pickup: 'Manifested',
   assigned_for_seller_pickup: 'Manifested',
+  out_for_pickup: 'Out For Pickup',
+  out_for_seller_pickup: 'Out For Pickup',
+  item_out_for_pickup: 'Out For Pickup',
   picked: 'Picked Up',
+  picked_up: 'Picked Up',
+  in_transit: 'In Transit',
   recd_at_fwd_hub: 'At Hub',
+  received_at_forward_hub: 'At Hub',
+  recd_at_dest_hub: 'At Hub',
+  recd_at_dc: 'At Hub',
+  recd_at_fwd_dc: 'At Hub',
+  reached_at_hub: 'At Hub',
   assigned_for_delivery: 'Out For Delivery',
+  out_for_delivery: 'Out For Delivery',
   ofd: 'Out For Delivery',
   delivered: 'Delivered',
   cid: 'Delivery Exception',
+  customer_initiated_delay: 'Delivery Exception',
+  sid: 'Delivery Exception',
+  seller_initiated_delay: 'Delivery Exception',
   nc: 'Delivery Exception',
+  not_contactable: 'Delivery Exception',
   na: 'Delivery Exception',
+  not_attempted: 'Delivery Exception',
   on_hold: 'Delivery Exception',
+  ndr: 'Delivery Exception',
+  delivery_exception: 'Delivery Exception',
   reopen_ndr: 'In Transit',
   cancelled_by_customer: 'Cancelled',
+  cancelled_by_seller: 'Cancelled',
+  cancelled: 'Cancelled',
+  canceled: 'Cancelled',
   rts: 'Return In Transit',
+  rts_in_transit: 'Return In Transit',
   rto: 'Return In Transit',
+  rto_in_transit: 'Return In Transit',
+  return_in_transit: 'Return In Transit',
   rts_d: 'Returned to Origin',
+  rts_delivered: 'Returned to Origin',
   rto_d: 'Returned to Origin',
+  rto_delivered: 'Returned to Origin',
+  returned_to_origin: 'Returned to Origin',
   lost: 'Delivery Exception',
 };
+
+function lookupShadowfaxMap(raw: string | null | undefined): (KSRTrackingStatus | string) | undefined {
+  const cleaned = (raw || '').trim().toLowerCase();
+  if (!cleaned) return undefined;
+  if (SHADOWFAX_STATUS_MAP[cleaned]) return SHADOWFAX_STATUS_MAP[cleaned];
+  const underscored = cleaned.replace(/[\s-]+/g, '_');
+  return SHADOWFAX_STATUS_MAP[underscored];
+}
 
 /**
  * Normalizes Shadowfax status_id and optional display status into KSR canonical statuses.
@@ -217,25 +253,30 @@ export function normalizeShadowfaxStatus(
   statusId: string | null | undefined,
   statusDisplay?: string | null | undefined
 ): KSRTrackingStatus | string {
-  const id = (statusId || '').trim().toLowerCase();
+  const id = (statusId || '').trim();
   const display = (statusDisplay || '').trim();
 
-  if (id && SHADOWFAX_STATUS_MAP[id]) {
-    return SHADOWFAX_STATUS_MAP[id];
+  const mappedFromId = lookupShadowfaxMap(id);
+  if (mappedFromId) {
+    return mappedFromId;
+  }
+
+  const mappedFromDisplay = lookupShadowfaxMap(display);
+  if (mappedFromDisplay) {
+    return mappedFromDisplay;
   }
 
   if (display) {
-    const displayKey = display.toLowerCase();
-    if (SHADOWFAX_STATUS_MAP[displayKey]) {
-      return SHADOWFAX_STATUS_MAP[displayKey];
-    }
     if (isReturnStatus(display, undefined)) {
       return resolveReturnDescription(display, undefined);
     }
     if (isExceptionStatus(display, undefined)) {
       return resolveExceptionDescription(display, undefined);
     }
-    return normalizeOperationalStatus(display, undefined);
+    const opDisplay = normalizeOperationalStatus(display, undefined);
+    if (opDisplay && opDisplay !== 'Unknown') {
+      return opDisplay;
+    }
   }
 
   if (!id) return 'In Transit';
@@ -245,7 +286,8 @@ export function normalizeShadowfaxStatus(
   if (isExceptionStatus(id, undefined)) {
     return resolveExceptionDescription(id, undefined);
   }
-  return normalizeOperationalStatus(id, undefined);
+  const opId = normalizeOperationalStatus(id, undefined);
+  return opId && opId !== 'Unknown' ? opId : 'In Transit';
 }
 
 /**

@@ -44,6 +44,7 @@ import {
   registerAndSyncTrackingMore,
   syncShipmentWithTrackingMore,
 } from '@/server/services/trackingmore-sync';
+import { syncTracking } from '@/lib/courier/sync';
 import {
   TRACKING_ALERT_SETTING_KEYS,
   evaluateTrackingAlert,
@@ -1044,8 +1045,31 @@ async function persistShipmentWithSideEffects(params: {
   }
 
   let trackingWarning: string | undefined;
-  // Credit protection: only register with TrackingMore when mode === 'trackingmore'
   if (
+    shipment &&
+    shipment.official_tracking_id &&
+    getTrackingMode(shipment.service) === 'shadowfax_direct'
+  ) {
+    if (process.env.SHADOWFAX_API_TOKEN?.trim()) {
+      try {
+        const sfxResult = await syncTracking(shipment.id);
+        if (sfxResult && sfxResult.new_events > 0) {
+          const refreshed = await prisma.shipment.findUnique({
+            where: { id: shipment.id },
+            include: { history: { orderBy: [{ occurred_at: 'desc' }, { created_at: 'desc' }] } },
+          });
+          if (refreshed) {
+            shipment = refreshed;
+          }
+        }
+      } catch (sfxErr: any) {
+        const msg = sfxErr?.message || 'Shadowfax initial tracking sync failed.';
+        trackingWarning = msg;
+        console.warn(`[Admin Shadowfax Sync] Non-blocking sync error for ${shipment.tracking_id}:`, msg);
+      }
+    }
+  } else if (
+    // Credit protection: only register with TrackingMore when mode === 'trackingmore'
     shipment &&
     shipment.official_tracking_id &&
     getTrackingMode(shipment.service) === 'trackingmore'
