@@ -188,6 +188,66 @@ export function resolveExceptionDescription(
   return s || 'Delivery Exception';
 }
 
+const SHADOWFAX_STATUS_MAP: Record<string, KSRTrackingStatus | string> = {
+  new: 'Shipment Created',
+  assigned_for_pickup: 'Manifested',
+  assigned_for_seller_pickup: 'Manifested',
+  picked: 'Picked Up',
+  recd_at_fwd_hub: 'At Hub',
+  assigned_for_delivery: 'Out For Delivery',
+  ofd: 'Out For Delivery',
+  delivered: 'Delivered',
+  cid: 'Delivery Exception',
+  nc: 'Delivery Exception',
+  na: 'Delivery Exception',
+  on_hold: 'Delivery Exception',
+  reopen_ndr: 'In Transit',
+  cancelled_by_customer: 'Cancelled',
+  rts: 'Return In Transit',
+  rto: 'Return In Transit',
+  rts_d: 'Returned to Origin',
+  rto_d: 'Returned to Origin',
+  lost: 'Delivery Exception',
+};
+
+/**
+ * Normalizes Shadowfax status_id and optional display status into KSR canonical statuses.
+ */
+export function normalizeShadowfaxStatus(
+  statusId: string | null | undefined,
+  statusDisplay?: string | null | undefined
+): KSRTrackingStatus | string {
+  const id = (statusId || '').trim().toLowerCase();
+  const display = (statusDisplay || '').trim();
+
+  if (id && SHADOWFAX_STATUS_MAP[id]) {
+    return SHADOWFAX_STATUS_MAP[id];
+  }
+
+  if (display) {
+    const displayKey = display.toLowerCase();
+    if (SHADOWFAX_STATUS_MAP[displayKey]) {
+      return SHADOWFAX_STATUS_MAP[displayKey];
+    }
+    if (isReturnStatus(display, undefined)) {
+      return resolveReturnDescription(display, undefined);
+    }
+    if (isExceptionStatus(display, undefined)) {
+      return resolveExceptionDescription(display, undefined);
+    }
+    return normalizeOperationalStatus(display, undefined);
+  }
+
+  if (!id) return 'In Transit';
+  if (isReturnStatus(id, undefined)) {
+    return resolveReturnDescription(id, undefined);
+  }
+  if (isExceptionStatus(id, undefined)) {
+    return resolveExceptionDescription(id, undefined);
+  }
+  return normalizeOperationalStatus(id, undefined);
+}
+
 /**
  * Normalizes Delhivery B2B carrier statuses and remarks into canonical KSR statuses.
  */

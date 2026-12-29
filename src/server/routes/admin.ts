@@ -33,9 +33,11 @@ import { isDelhiveryService } from '@/lib/courier/aggregation';
 import { isCancelledOrReturnedStatus } from '@/lib/courier/normalization';
 import { DYNAMIC_EDD_KEYS, extractFirstValidCalendarDate } from '@/lib/courier/date-extraction';
 import {
+  SHADOWFAX_DIRECT_SLUGS,
   detectTrackingMoreCarrier,
   getTrackingMode,
   getTrackingMoreCode,
+  isShadowfaxTrackingNumber,
   normalizeServiceSlug,
 } from '@/lib/courier/registry';
 import {
@@ -47,6 +49,12 @@ import {
   evaluateTrackingAlert,
   parseTrackingAlertThresholds,
 } from '@/lib/courier/tracking-alerts';
+import {
+  MAX_BULK_SHIPMENT_ROWS,
+  validateAndNormalizeBulkRow,
+  BulkUploadCreatedItem,
+  BulkUploadErrorItem,
+} from '@/lib/bulk-shipments';
 
 function safeRevalidateShipments(shipmentId?: string) {
   try {
@@ -497,12 +505,13 @@ router.post('/tracking/detect-carrier', async (req, res) => {
   try {
     const rawNumber = req.body?.trackingNumber ?? req.body?.tracking_number;
     const trackingNumber = typeof rawNumber === 'string' ? rawNumber.trim() : '';
+    const rawService = req.body?.service;
+    const selectedService = typeof rawService === 'string' ? rawService.trim() : '';
 
     if (!trackingNumber) {
       return res.status(400).json({ success: false, message: 'Tracking number is required' });
     }
 
-    const detected = await detectTrackingMoreCarrier(trackingNumber);
     const dbServices = await prisma.service.findMany({
       where: { is_enabled: true },
       select: { name: true, slug: true },
@@ -513,6 +522,48 @@ router.post('/tracking/detect-carrier', async (req, res) => {
       dbByNormalized.set(normalizeServiceSlug(svc.slug), svc);
       dbByNormalized.set(normalizeServiceSlug(svc.name), svc);
     }
+
+    // Credit-protection guard: NEVER send Shadowfax AWBs or Shadowfax service selections to TrackingMore
+    const isShadowfaxDirect =
+      getTrackingMode(selectedService) === 'shadowfax_direct' ||
+      isShadowfaxTrackingNumber(trackingNumber);
+
+    if (isShadowfaxDirect) {
+      if (isShadowfaxTrackingNumber(trackingNumber)) {
+        let shadowfaxDbMatch: { name: string; slug: string } | undefined;
+        for (const slug of SHADOWFAX_DIRECT_SLUGS) {
+          const found = dbByNormalized.get(slug);
+          if (found) {
+            shadowfaxDbMatch = found;
+            break;
+          }
+        }
+        return res.json({
+          success: true,
+          data: {
+            trackingNumber,
+            matches: [
+              {
+                courier_code: 'shadowfax',
+                courier_name: 'Shadowfax',
+                service_slug: shadowfaxDbMatch?.slug || 'shadowfax',
+                service_name: shadowfaxDbMatch?.name || 'SHADOWFAX',
+              },
+            ],
+          },
+        });
+      }
+
+      return res.json({
+        success: true,
+        data: {
+          trackingNumber,
+          matches: [],
+        },
+      });
+    }
+
+    const detected = await detectTrackingMoreCarrier(trackingNumber);
 
     const matches = detected.map((item) => {
       const dbMatch = dbByNormalized.get(normalizeServiceSlug(item.service_slug));
@@ -831,6 +882,391 @@ const generateTrackingId = async () => {
   return `KSR${randomNum}`;
 };
 
+async function persistShipmentWithSideEffects(params: {
+  shipmentData: Record<string, any>;
+  medium?: string | null;
+  sourceQuoteId?: string | null;
+  adminUserId?: string | null;
+  reservedTrackingIds?: Set<string>;
+  skipRevalidate?: boolean;
+  swallowTrackingMoreErrors?: boolean;
+}): Promise<{
+  shipment: any;
+  trackingWarning?: string;
+}> {
+  const {
+    shipmentData,
+    medium,
+    sourceQuoteId,
+    adminUserId = null,
+    reservedTrackingIds,
+    skipRevalidate = false,
+    swallowTrackingMoreErrors = false,
+  } = params;
+
+  const data = { ...shipmentData };
+  delete data.customer_id;
+  delete data.customer;
+
+  const linkedCustomerId = await upsertAndLinkCustomerForShipment({
+    sender_name: data.sender_name,
+    sender_phone: data.sender_phone,
+    sender_city: data.sender_city,
+    sender_email: data.sender_email,
+    sender_address: data.sender_address,
+    sender_pincode: data.sender_pincode,
+  });
+  if (linkedCustomerId) {
+    data.customer_id = linkedCustomerId;
+  }
+
+  let shipment: any;
+  let attempts = 0;
+  const maxAttempts = 3;
+
+  while (attempts < maxAttempts) {
+    try {
+      let tracking_id = await generateTrackingId();
+      if (reservedTrackingIds) {
+        let localDraws = 0;
+        while (reservedTrackingIds.has(tracking_id) && localDraws < 10) {
+          tracking_id = await generateTrackingId();
+          localDraws++;
+        }
+        reservedTrackingIds.add(tracking_id);
+      }
+
+      const createShipmentOp = prisma.shipment.create({
+        data: {
+          ...data,
+          tracking_id,
+          history: {
+            create: {
+              status: 'Shipment Created',
+              location: data.origin || null,
+              occurred_at: data.booked_date,
+              updated_by: adminUserId,
+              note: sourceQuoteId ? `Created from Quote ${sourceQuoteId}` : 'Shipment created',
+            },
+          },
+        } as any,
+      });
+
+      if (sourceQuoteId) {
+        const updateQuoteOp = prisma.quotationRequest.update({
+          where: { id: sourceQuoteId },
+          data: {
+            status: 'Closed',
+            history: {
+              create: {
+                status: 'Closed',
+                occurred_at: new Date(),
+                updated_by: adminUserId,
+                note: `Closed due to Shipment Creation`,
+              },
+            },
+          },
+        });
+
+        const [createdShipment] = await prisma.$transaction([createShipmentOp, updateQuoteOp]);
+        shipment = createdShipment;
+      } else {
+        shipment = await createShipmentOp;
+      }
+
+      if (medium && shipment?.id) {
+        await prisma.$executeRawUnsafe(
+          'UPDATE "shipments" SET "medium" = $1 WHERE "id" = $2::uuid',
+          medium,
+          shipment.id
+        );
+        shipment.medium = medium;
+      }
+
+      break;
+    } catch (e: any) {
+      if (e.code === 'P2002' && e.meta?.target?.includes('tracking_id')) {
+        attempts++;
+        if (attempts >= maxAttempts) {
+          throw new Error('Failed to generate unique tracking ID after 3 attempts');
+        }
+      } else {
+        throw e;
+      }
+    }
+  }
+
+  // Replay pending webhooks if any arrived before shipment creation
+  if (shipment && shipment.official_tracking_id) {
+    try {
+      const pendingEvents = await prisma.pendingWebhookEvent.findMany({
+        where: { official_tracking_id: shipment.official_tracking_id },
+        orderBy: { created_at: 'asc' },
+      });
+
+      if (pendingEvents.length > 0) {
+        const { extractWebhookFieldsFromPending, processWebhookEventCore } = await import('./webhooks');
+        for (const pending of pendingEvents) {
+          try {
+            const payload = pending.payload as any;
+            const {
+              eventStatus,
+              eventLocation,
+              eventTimeStr,
+              eventCustomerUpdate,
+              estimatedDeliveryStr,
+            } = extractWebhookFieldsFromPending(pending.provider, payload);
+
+            if (eventStatus) {
+              const result = await processWebhookEventCore(
+                shipment.official_tracking_id,
+                pending.provider,
+                eventStatus,
+                eventLocation,
+                eventTimeStr,
+                eventCustomerUpdate,
+                estimatedDeliveryStr,
+                payload
+              );
+
+              if (result.status >= 200 && result.status < 300) {
+                await prisma.pendingWebhookEvent.delete({ where: { id: pending.id } });
+              }
+            }
+          } catch (e) {
+            console.error(`[Pending Webhook] Failed to process pending event ${pending.id}:`, e);
+          }
+        }
+      }
+    } catch (err) {
+      console.error('[Pending Webhook] Error fetching/processing pending events:', err);
+    }
+  }
+
+  let trackingWarning: string | undefined;
+  // Credit protection: only register with TrackingMore when mode === 'trackingmore'
+  if (
+    shipment &&
+    shipment.official_tracking_id &&
+    getTrackingMode(shipment.service) === 'trackingmore'
+  ) {
+    try {
+      const syncResult = await registerAndSyncTrackingMore(shipment.id);
+      if (syncResult && (!syncResult.success || (syncResult.skipped && syncResult.reason))) {
+        trackingWarning = syncResult.reason || 'TrackingMore registration did not complete immediately.';
+        console.warn(`[Admin Create Shipment] TrackingMore warning for ${shipment.tracking_id}: ${trackingWarning}`);
+      }
+      if (syncResult && syncResult.new_events > 0) {
+        const refreshed = await prisma.shipment.findUnique({
+          where: { id: shipment.id },
+          include: { history: { orderBy: [{ occurred_at: 'desc' }, { created_at: 'desc' }] } },
+        });
+        if (refreshed) {
+          shipment = refreshed;
+        }
+      }
+    } catch (tmErr: any) {
+      if (!swallowTrackingMoreErrors) {
+        throw tmErr;
+      }
+      trackingWarning = tmErr?.message || 'TrackingMore registration failed.';
+      console.warn(`[Admin Bulk Shipment] TrackingMore exception for ${shipment.tracking_id}:`, trackingWarning);
+    }
+  }
+
+  if (!skipRevalidate) {
+    safeRevalidateShipments(shipment?.id);
+  }
+
+  return { shipment, trackingWarning };
+}
+
+router.post('/shipments/bulk', async (req, res) => {
+  try {
+    const rawRows = req.body?.rows;
+    if (!Array.isArray(rawRows) || rawRows.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'rows must be a non-empty array of shipments',
+      });
+    }
+
+    if (rawRows.length > MAX_BULK_SHIPMENT_ROWS) {
+      return res.status(400).json({
+        success: false,
+        message: `Maximum ${MAX_BULK_SHIPMENT_ROWS} rows allowed per bulk upload`,
+      });
+    }
+
+    const enabledServices = await prisma.service.findMany({
+      where: { is_enabled: true },
+      select: { slug: true, name: true },
+    });
+
+    const candidateOfficialIds = Array.from(
+      new Set(
+        rawRows
+          .flatMap((row: any) => {
+            const rawId =
+              row && typeof row.official_tracking_id === 'string'
+                ? row.official_tracking_id.trim()
+                : row?.official_tracking_id !== undefined && row?.official_tracking_id !== null
+                  ? String(row.official_tracking_id).trim()
+                  : '';
+            return rawId ? [rawId, rawId.toUpperCase(), rawId.toLowerCase()] : [];
+          })
+      )
+    );
+
+    const existingOfficialRows =
+      candidateOfficialIds.length > 0
+        ? await prisma.shipment.findMany({
+            where: { official_tracking_id: { in: candidateOfficialIds } },
+            select: { official_tracking_id: true },
+          })
+        : [];
+
+    const existingOfficialIds = new Set<string>(
+      existingOfficialRows
+        .map((r) => (r.official_tracking_id || '').trim().toUpperCase())
+        .filter(Boolean)
+    );
+    const seenOfficialIds = new Set<string>();
+
+    const created: BulkUploadCreatedItem[] = [];
+    const errors: BulkUploadErrorItem[] = [];
+    const reservedTrackingIds = new Set<string>();
+    const adminUserId = (req as any).user?.id || null;
+    let trackingMoreCallCount = 0;
+
+    for (let idx = 0; idx < rawRows.length; idx++) {
+      const rawRow = rawRows[idx] && typeof rawRows[idx] === 'object' ? rawRows[idx] : {};
+      const rowIndex =
+        typeof rawRow.rowIndex === 'number' && Number.isFinite(rawRow.rowIndex)
+          ? rawRow.rowIndex
+          : idx + 1;
+      const officialIdForReport =
+        rawRow.official_tracking_id !== undefined && rawRow.official_tracking_id !== null
+          ? String(rawRow.official_tracking_id).trim()
+          : '';
+
+      const validation = validateAndNormalizeBulkRow(rawRow, {
+        enabledServices,
+        existingOfficialIds,
+        seenOfficialIds,
+      });
+
+      if (!validation.valid || !validation.normalized) {
+        errors.push({
+          rowIndex,
+          official_tracking_id: officialIdForReport,
+          error: validation.errors.join('; ') || 'Invalid row data',
+        });
+        continue;
+      }
+
+      const norm = validation.normalized;
+      const isInitialCancelledOrReturned = isCancelledOrReturnedStatus('Shipment Created');
+      const mode = getTrackingMode(norm.service);
+      if (mode === 'trackingmore' && trackingMoreCallCount > 0) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+
+      try {
+        const { shipment, trackingWarning } = await persistShipmentWithSideEffects({
+          shipmentData: {
+            official_tracking_id: norm.official_tracking_id,
+            booked_date: norm.booked_date,
+            estimated_delivery: norm.estimated_delivery,
+            shipment_type: norm.shipment_type,
+            service: norm.service,
+            service_through: norm.service_through,
+            sender_name: norm.sender_name,
+            sender_phone: norm.sender_phone,
+            sender_city: norm.sender_city,
+            sender_email: norm.sender_email,
+            sender_address: norm.sender_address,
+            sender_state: norm.sender_state,
+            sender_pincode: norm.sender_pincode,
+            sender_country: norm.sender_country,
+            receiver_name: norm.receiver_name,
+            receiver_phone: norm.receiver_phone,
+            receiver_city: norm.receiver_city,
+            receiver_pincode: norm.receiver_pincode,
+            receiver_email: norm.receiver_email,
+            receiver_address: norm.receiver_address,
+            receiver_state: norm.receiver_state,
+            receiver_country: norm.receiver_country,
+            origin: norm.origin,
+            destination: norm.destination,
+            weight: norm.weight,
+            num_packages: norm.num_packages,
+            paid_amount: norm.paid_amount,
+            received_amount: norm.received_amount,
+            miscellaneous_charges: norm.miscellaneous_charges,
+            profit: isInitialCancelledOrReturned ? 0 : norm.profit,
+            profit_decision: isInitialCancelledOrReturned ? 'zero' : null,
+            description: norm.description,
+            internal_notes: norm.internal_notes,
+            tracking_type: 'manual',
+            current_status: 'Shipment Created',
+          },
+          medium: norm.medium,
+          adminUserId,
+          reservedTrackingIds,
+          skipRevalidate: true,
+          swallowTrackingMoreErrors: true,
+        });
+
+        if (mode === 'trackingmore') {
+          trackingMoreCallCount++;
+        }
+
+        created.push({
+          rowIndex,
+          tracking_id: shipment.tracking_id,
+          official_tracking_id: shipment.official_tracking_id,
+          service: shipment.service,
+          ...(trackingWarning ? { tracking_warning: trackingWarning } : {}),
+        });
+      } catch (rowErr: any) {
+        const msg =
+          rowErr?.code === 'P2002' &&
+          Array.isArray(rowErr?.meta?.target) &&
+          rowErr.meta.target.includes('official_tracking_id')
+            ? 'Official tracking number must be unique'
+            : rowErr?.message || 'Failed to create shipment';
+        errors.push({
+          rowIndex,
+          official_tracking_id: norm.official_tracking_id,
+          error: msg,
+        });
+      }
+    }
+
+    if (created.length > 0) {
+      safeRevalidateShipments();
+    }
+
+    return res.json({
+      success: true,
+      data: {
+        total: rawRows.length,
+        createdCount: created.length,
+        failedCount: errors.length,
+        created,
+        errors,
+      },
+    });
+  } catch (err: any) {
+    console.error('[Bulk Upload Error]:', err);
+    return res.status(500).json({
+      success: false,
+      message: err?.message || 'Bulk upload failed',
+    });
+  }
+});
+
 router.post('/shipments', async (req, res) => {
   try {
     const { source_quote_id, entry_type, ...data } = req.body;
@@ -1022,170 +1458,13 @@ router.post('/shipments', async (req, res) => {
 
     const medium = data.medium;
     delete data.medium;
-    delete data.customer_id;
-    delete data.customer;
 
-    const linkedCustomerId = await upsertAndLinkCustomerForShipment({
-      sender_name: data.sender_name,
-      sender_phone: data.sender_phone,
-      sender_city: data.sender_city,
-      sender_email: data.sender_email,
-      sender_address: data.sender_address,
-      sender_pincode: data.sender_pincode,
+    const { shipment, trackingWarning } = await persistShipmentWithSideEffects({
+      shipmentData: data,
+      medium,
+      sourceQuoteId: source_quote_id,
+      adminUserId: (req as any).user?.id || null,
     });
-    if (linkedCustomerId) {
-      data.customer_id = linkedCustomerId;
-    }
-
-    let shipment;
-    let attempts = 0;
-    const maxAttempts = 3;
-
-    while (attempts < maxAttempts) {
-      try {
-        const tracking_id = await generateTrackingId();
-        
-        const createShipmentOp = prisma.shipment.create({
-          data: {
-            ...data,
-            tracking_id,
-            history: {
-              create: {
-                status: 'Shipment Created',
-                location: data.origin || null,
-                occurred_at: data.booked_date,
-                updated_by: (req as any).user.id,
-                note: source_quote_id ? `Created from Quote ${source_quote_id}` : 'Shipment created'
-              }
-            }
-          }
-        });
-
-        if (source_quote_id) {
-          const updateQuoteOp = prisma.quotationRequest.update({
-            where: { id: source_quote_id },
-            data: {
-              status: 'Closed',
-              history: {
-                create: {
-                  status: 'Closed',
-                  occurred_at: new Date(),
-                  updated_by: (req as any).user.id,
-                  note: `Closed due to Shipment Creation`
-                }
-              }
-            }
-          });
-
-          const [createdShipment, _updatedQuote] = await prisma.$transaction([createShipmentOp, updateQuoteOp]);
-          shipment = createdShipment;
-        } else {
-          shipment = await createShipmentOp;
-        }
-
-        if (medium && shipment?.id) {
-          await prisma.$executeRawUnsafe(
-            'UPDATE "shipments" SET "medium" = $1 WHERE "id" = $2::uuid',
-            medium,
-            shipment.id
-          );
-          (shipment as any).medium = medium;
-        }
-        
-        break; // Success
-      } catch (e: any) {
-        if (e.code === 'P2002' && e.meta?.target?.includes('tracking_id')) {
-          attempts++;
-          if (attempts >= maxAttempts) throw new Error('Failed to generate unique tracking ID after 3 attempts');
-        } else {
-          throw e;
-        }
-      }
-    }
-
-    // Process pending webhooks if any
-    if (shipment && shipment.official_tracking_id) {
-      try {
-        const pendingEvents = await prisma.pendingWebhookEvent.findMany({
-          where: { official_tracking_id: shipment.official_tracking_id },
-          orderBy: { created_at: 'asc' }
-        });
-
-        if (pendingEvents.length > 0) {
-          const { processWebhookEventCore } = await import('./webhooks');
-          for (const pending of pendingEvents) {
-            try {
-              const payload = pending.payload as any;
-              
-              let eventStatus, eventLocation, eventTimeStr, eventCustomerUpdate, estimatedDeliveryStr;
-              
-              if (pending.provider === 'delhiveryb2c') {
-                const statusObj = payload.Shipment?.Status || {};
-                eventStatus = statusObj.Status;
-                eventLocation = statusObj.StatusLocation;
-                eventTimeStr = statusObj.StatusDateTime || payload.Shipment?.PickUpDate;
-                eventCustomerUpdate = statusObj.Instructions;
-                estimatedDeliveryStr = payload.Shipment?.ExpectedDeliveryDate;
-              } else if (pending.provider === 'delhiveryb2b') {
-                eventStatus = payload.status;
-                eventLocation = payload.location;
-                eventTimeStr = payload.timestamp ? (typeof payload.timestamp === 'number' ? new Date(payload.timestamp).toISOString() : payload.timestamp) : null;
-                eventCustomerUpdate = payload.shipment_remark;
-                const dynamicDate = extractFirstValidCalendarDate(payload, DYNAMIC_EDD_KEYS);
-                estimatedDeliveryStr = dynamicDate ? dynamicDate.toISOString() : undefined;
-              }
-
-              if (eventStatus) {
-                const result = await processWebhookEventCore(
-                  shipment.official_tracking_id,
-                  pending.provider,
-                  eventStatus,
-                  eventLocation,
-                  eventTimeStr,
-                  eventCustomerUpdate,
-                  estimatedDeliveryStr,
-                  payload
-                );
-                
-                // Only delete if successful or considered a duplicate (HTTP 2xx)
-                if (result.status >= 200 && result.status < 300) {
-                  await prisma.pendingWebhookEvent.delete({ where: { id: pending.id } });
-                }
-              }
-            } catch (e) {
-              console.error(`[Pending Webhook] Failed to process pending event ${pending.id}:`, e);
-              // Do NOT delete pending event on failure.
-            }
-          }
-        }
-      } catch (err) {
-        console.error('[Pending Webhook] Error fetching/processing pending events:', err);
-      }
-    }
-
-    let trackingWarning: string | undefined;
-    if (
-      shipment &&
-      shipment.official_tracking_id &&
-      getTrackingMode(shipment.service) === 'trackingmore'
-    ) {
-      const syncResult = await registerAndSyncTrackingMore(shipment.id);
-      if (syncResult && (!syncResult.success || (syncResult.skipped && syncResult.reason))) {
-        trackingWarning = syncResult.reason || 'TrackingMore registration did not complete immediately.';
-        console.warn(`[Admin Create Shipment] TrackingMore warning for ${shipment.tracking_id}: ${trackingWarning}`);
-      }
-      if (syncResult && syncResult.new_events > 0) {
-        const refreshed = await prisma.shipment.findUnique({
-          where: { id: shipment.id },
-          include: { history: { orderBy: [{ occurred_at: 'desc' }, { created_at: 'desc' }] } },
-        });
-        if (refreshed) {
-          shipment = refreshed;
-        }
-      }
-    }
-
-    safeRevalidateShipments(shipment?.id);
 
     res.json({
       success: true,

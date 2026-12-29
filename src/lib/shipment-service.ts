@@ -1,4 +1,5 @@
 import { apiFetch, API_HOST } from './api-client';
+import type { BulkShipmentInputRow, BulkUploadResult } from './bulk-shipments';
 const API_BASE = `${API_HOST}/api/admin`;
 
 export const shipmentService = {
@@ -158,7 +159,7 @@ export const shipmentService = {
     });
   },
 
-  async detectCarrier(trackingNumber: string): Promise<{
+  async detectCarrier(trackingNumber: string, service?: string): Promise<{
     trackingNumber: string;
     matches: Array<{
       courier_code: string;
@@ -171,7 +172,7 @@ export const shipmentService = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'include',
-      body: JSON.stringify({ trackingNumber })
+      body: JSON.stringify({ trackingNumber, ...(service ? { service } : {}) })
     });
     return res as {
       trackingNumber: string;
@@ -182,6 +183,16 @@ export const shipmentService = {
         service_name: string;
       }>;
     };
+  },
+
+  async bulkCreateShipments(rows: BulkShipmentInputRow[]): Promise<BulkUploadResult> {
+    const res = await apiFetch(`${API_BASE}/shipments/bulk`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ rows }),
+    });
+    return res as BulkUploadResult;
   },
 
   async getTrackingAlerts(): Promise<{

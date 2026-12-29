@@ -2,12 +2,13 @@ import { isCancelledOrReturnedStatus } from './normalization';
 import { prisma } from '@/lib/db';
 import { getCourierProvider } from './index';
 import { isDuplicateEvent } from './identity';
-import { TrackingEvent, getStatusRank } from './types';
+import { TrackingEvent, TrackingResponse, getStatusRank } from './types';
 import { parseCalendarDate } from '@/lib/datetime';
 import { runWithShipmentLock } from '@/lib/concurrency';
 
 export interface SyncOptions {
   skipLock?: boolean;
+  prefetchedTrackingData?: TrackingResponse;
 }
 
 /**
@@ -48,12 +49,10 @@ export async function syncTrackingCore(shipmentId: string, options?: SyncOptions
     throw new Error("Shipment does not have an official tracking ID (AWB) assigned.");
   }
 
-  // 4. Select the appropriate CourierProvider
-  const provider = getCourierProvider(shipment.service);
-
-  // 5. Request tracking data from that provider
-  // (6. The provider normalizes the response internally into KSR's format)
-  const trackingData = await provider.trackShipment(shipment.official_tracking_id);
+  // 4-6. Use pre-fetched bulk data if provided, else call the direct CourierProvider API
+  const trackingData = options?.prefetchedTrackingData
+    ? options.prefetchedTrackingData
+    : await getCourierProvider(shipment.service).trackShipment(shipment.official_tracking_id);
 
   // Execute database reads and updates atomically inside a transaction to prevent stale-read overwrites
   return await prisma.$transaction(async (tx) => {
@@ -220,6 +219,12 @@ export async function syncTrackingCore(shipmentId: string, options?: SyncOptions
         allowActiveRegressionTransition)
     ) {
       updateData.current_status = nextTargetEvent.status;
+      if (
+        nextTargetEvent.status.trim().toLowerCase() === 'delivered' &&
+        !freshShipment.delivered_at
+      ) {
+        updateData.delivered_at = nextTargetEvent.occurred_at;
+      }
       if (isCancelledOrReturnedStatus(nextTargetEvent.status)) {
         if (!isCancelledOrReturnedStatus(freshShipment.current_status) || !freshShipment.profit_decision) {
           updateData.profit_decision = 'pending';

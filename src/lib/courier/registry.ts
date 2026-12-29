@@ -1,4 +1,4 @@
-export type TrackingMode = 'delhivery_direct' | 'trackingmore' | 'manual';
+export type TrackingMode = 'delhivery_direct' | 'shadowfax_direct' | 'trackingmore' | 'manual';
 
 export interface TrackingMoreCarrierSpec {
   serviceSlug: string;
@@ -19,7 +19,6 @@ export const TRACKINGMORE_CARRIERS: readonly TrackingMoreCarrierSpec[] = [
   { serviceSlug: 'amazon-shipping-fr', trackingmoreCode: 'amazon-shipping-fr', displayName: 'Amazon Shipping FR' },
   { serviceSlug: 'amazon-shipping-it', trackingmoreCode: 'amazon-shipping-it', displayName: 'Amazon Shipping IT' },
   { serviceSlug: 'aramex', trackingmoreCode: 'aramex', displayName: 'Aramex' },
-  { serviceSlug: 'shadowfax', trackingmoreCode: 'shadowfax', displayName: 'Shadowfax' },
   { serviceSlug: 'ekart', trackingmoreCode: 'ekart', displayName: 'Ekart' },
   { serviceSlug: 'xpressbees', trackingmoreCode: 'xpressbees', displayName: 'XpressBees' },
   { serviceSlug: 'shree-tirupati-courier', trackingmoreCode: 'shree-tirupati-courier', displayName: 'Shree Tirupati Courier' },
@@ -29,6 +28,7 @@ export const TRACKINGMORE_CARRIERS: readonly TrackingMoreCarrierSpec[] = [
 ] as const;
 
 const DELHIVERY_DIRECT_SLUGS = new Set(['delhiveryb2b', 'delhiveryb2c', 'delhivery']);
+export const SHADOWFAX_DIRECT_SLUGS = new Set(['shadowfax', 'shadowfaxcourier', 'sfx']);
 
 const TRACKINGMORE_BY_NORMALIZED_SLUG = new Map<string, TrackingMoreCarrierSpec>(
   TRACKINGMORE_CARRIERS.map((spec) => [normalizeServiceSlug(spec.serviceSlug), spec])
@@ -51,12 +51,21 @@ export function normalizeServiceSlug(serviceSlug: string | null | undefined): st
 }
 
 /**
+ * Checks whether a tracking number matches standard Shadowfax AWB prefixes (e.g. SF1234567890).
+ */
+export function isShadowfaxTrackingNumber(trackingNumber: string | null | undefined): boolean {
+  const clean = (trackingNumber || '').trim();
+  return /^SF\d+/i.test(clean);
+}
+
+/**
  * Returns the tracking automation mode for a given service slug.
  */
 export function getTrackingMode(serviceSlug: string | null | undefined): TrackingMode {
   const normalized = normalizeServiceSlug(serviceSlug);
   if (!normalized) return 'manual';
   if (DELHIVERY_DIRECT_SLUGS.has(normalized)) return 'delhivery_direct';
+  if (SHADOWFAX_DIRECT_SLUGS.has(normalized)) return 'shadowfax_direct';
   if (TRACKINGMORE_BY_NORMALIZED_SLUG.has(normalized)) return 'trackingmore';
   return 'manual';
 }

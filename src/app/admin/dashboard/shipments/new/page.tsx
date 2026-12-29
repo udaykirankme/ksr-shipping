@@ -7,7 +7,13 @@ import { getQuote } from '@/lib/quote-service';
 import { ArrowLeft, Save, RefreshCw, Share2, Plane, Truck, Check, Copy, Sparkles } from 'lucide-react';
 import Link from 'next/link';
 import { ServicesApi, ServiceThroughApi, ServiceItem } from '@/lib/services-api';
-import { normalizeServiceSlug, getTrackingMoreCode } from '@/lib/courier/registry';
+import {
+  SHADOWFAX_DIRECT_SLUGS,
+  getTrackingMode,
+  getTrackingMoreCode,
+  isShadowfaxTrackingNumber,
+  normalizeServiceSlug,
+} from '@/lib/courier/registry';
 import { PremiumSelect } from "@/components/ui/PremiumSelect";
 import { PremiumDatePicker } from "@/components/ui/PremiumDatePicker";
 import { PremiumTimePicker } from "@/components/ui/PremiumTimePicker";
@@ -80,6 +86,7 @@ export default function NewShipmentPage() {
   const recipientSearchSeqRef = useRef(0);
   const mobileLookupSeqRef = useRef(0);
   const loadedCustomerIdRef = useRef<string | null>(null);
+  const selectedServiceRef = useRef<string>('');
 
   const [dbServices, setDbServices] = useState<ServiceItem[]>([]);
   const [dbServiceThrough, setDbServiceThrough] = useState<ServiceItem[]>([]);
@@ -425,6 +432,10 @@ export default function NewShipmentPage() {
   }, [formData.sender_phone, selectedCustomer]);
 
   useEffect(() => {
+    selectedServiceRef.current = formData.service;
+  }, [formData.service]);
+
+  useEffect(() => {
     if (entryType !== 'shipment') return;
 
     const trimmed = formData.official_tracking_id.trim();
@@ -447,11 +458,49 @@ export default function NewShipmentPage() {
       return;
     }
 
+    // Local Shadowfax AWB match + strict credit protection: never call TrackingMore detect for Shadowfax
+    if (isShadowfaxTrackingNumber(trimmed)) {
+      const dbMatch = dbServices.find(
+        (s) =>
+          SHADOWFAX_DIRECT_SLUGS.has(normalizeServiceSlug(s.slug)) ||
+          SHADOWFAX_DIRECT_SLUGS.has(normalizeServiceSlug(s.name))
+      );
+      if (dbMatch) {
+        setDetectedMatches([
+          {
+            courier_code: 'shadowfax',
+            courier_name: 'Shadowfax',
+            service_slug: dbMatch.slug,
+            service_name: dbMatch.name,
+          },
+        ]);
+        if (manualOverrideTrackingRef.current !== trimmed) {
+          setFormData((prev) => ({
+            ...prev,
+            service: dbMatch.slug,
+          }));
+          setAutoDetectedForTracking(trimmed);
+        }
+      } else {
+        setDetectedMatches([]);
+        setAutoDetectedForTracking(null);
+      }
+      setDetectingCarrier(false);
+      return;
+    }
+
+    if (getTrackingMode(selectedServiceRef.current) === 'shadowfax_direct') {
+      setDetectedMatches([]);
+      setAutoDetectedForTracking(null);
+      setDetectingCarrier(false);
+      return;
+    }
+
     const seq = ++detectSeqRef.current;
     const timer = setTimeout(async () => {
       setDetectingCarrier(true);
       try {
-        const res = await shipmentService.detectCarrier(trimmed);
+        const res = await shipmentService.detectCarrier(trimmed, selectedServiceRef.current);
         if (seq !== detectSeqRef.current) return;
 
         const resolved = (res?.matches || [])

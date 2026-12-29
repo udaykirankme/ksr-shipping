@@ -609,7 +609,10 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
   const canSubmitStatusUpdate = isStatusFormComplete(statusUpdate);
   const canShareStatusUpdate = shareableStatus !== null;
   const trackingMode = getTrackingMode(shipment.service);
-  const canSyncCourierTracking = trackingMode === 'delhivery_direct' || trackingMode === 'trackingmore';
+  const canSyncCourierTracking =
+    trackingMode === 'delhivery_direct' ||
+    trackingMode === 'shadowfax_direct' ||
+    trackingMode === 'trackingmore';
 
   const notifyShipmentsChanged = () => {
     try {
@@ -1250,7 +1253,7 @@ export function ShipmentDetailClient({ shipmentId, initialData }: { shipmentId: 
     const { rethrowOnError = false, fromModal = false } = options;
     if (syncingRef.current || syncing) return undefined;
     if (!canSyncCourierTracking) {
-      const msg = 'Sync tracking is only supported for Delhivery and TrackingMore-enabled shipments.';
+      const msg = 'Sync tracking is only supported for Delhivery, Shadowfax, and TrackingMore-enabled shipments.';
       setError(msg);
       if (rethrowOnError) throw new Error(msg);
       return undefined;

@@ -275,7 +275,7 @@ export async function loadAdminAlertsOverview(): Promise<AdminAlertsOverview> {
 
   for (const s of activeTrackingCandidates) {
     const mode = getTrackingMode(s.service);
-    if (mode !== "trackingmore" && mode !== "delhivery_direct") continue;
+    if (mode !== "trackingmore" && mode !== "delhivery_direct" && mode !== "shadowfax_direct") continue;
     const officialId = (s.official_tracking_id || "").trim();
     if (!officialId) continue;
     const statusLower = (s.current_status || "").trim().toLowerCase();
@@ -327,7 +327,7 @@ export async function loadAdminAlertsOverview(): Promise<AdminAlertsOverview> {
       continue;
     }
 
-    // Delhivery direct mode: surface >24h no-update stalls cleanly without altering sync logic
+    // Direct carrier mode (Delhivery / Shadowfax): surface >24h no-update stalls cleanly without altering sync logic
     const checkpoints = (s.history || [])
       .filter(isCarrierHistoryCheckpoint)
       .map((h) => ({ ...h, occurredMs: new Date(h.occurred_at).getTime() }))
@@ -354,11 +354,13 @@ export async function loadAdminAlertsOverview(): Promise<AdminAlertsOverview> {
     const destinationText =
       s.destination || s.receiver_city || s.shipment_type || "Destination";
 
+    const defaultCarrierLabel = mode === "shadowfax_direct" ? "Shadowfax" : "Delhivery";
+
     automationRaw.push({
       alertKey: `auto__${s.id}__${stateToken}`,
       category: "automation_no_update",
       severity: alertType === "no_data" ? "danger" : "warning",
-      title: `${s.tracking_id} · ${(s.service || "Delhivery").toUpperCase()}`,
+      title: `${s.tracking_id} · ${(s.service || defaultCarrierLabel).toUpperCase()}`,
       subtitle: `${badgeLabel} (${ageText})`,
       badgeLabel,
       detailLine: `AWB: ${officialId} · ${s.sender_name || "Sender"} → ${
@@ -372,7 +374,7 @@ export async function loadAdminAlertsOverview(): Promise<AdminAlertsOverview> {
       shipmentId: s.id,
       trackingId: s.tracking_id,
       officialTrackingId: officialId,
-      carrier: (s.service || "DELHIVERY").toUpperCase(),
+      carrier: (s.service || defaultCarrierLabel).toUpperCase(),
       canSync: true,
       ageHours: Math.round(ageMs / (1000 * 60 * 60)),
       sortAgeMs: ageMs,

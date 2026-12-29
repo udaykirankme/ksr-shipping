@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { syncTracking } from '@/lib/courier/sync';
-import { DYNAMIC_EDD_KEYS, extractFirstValidCalendarDate } from '@/lib/courier/date-extraction';
 import { getTrackingMode } from '@/lib/courier/registry';
 import { isCancelledOrReturnedStatus } from '@/lib/courier/normalization';
+import { bulkTrackShadowfax } from '@/lib/courier/providers/shadowfax';
 import { syncShipmentWithTrackingMore } from '@/server/services/trackingmore-sync';
 
 const TRACKINGMORE_RECONCILE_MIN_AGE_MS = 60 * 60 * 1000; // 1 hour backup reconcile interval
@@ -50,27 +50,17 @@ export async function GET(req: NextRequest) {
     let pendingFail = 0;
 
     if (pendingEvents.length > 0) {
-      const { processWebhookEventCore } = await import('@/server/routes/webhooks');
+      const { extractWebhookFieldsFromPending, processWebhookEventCore } = await import('@/server/routes/webhooks');
       for (const pending of pendingEvents) {
         try {
           const payload = pending.payload as any;
-          let eventStatus, eventLocation, eventTimeStr, eventCustomerUpdate, estimatedDeliveryStr;
-
-          if (pending.provider === 'delhiveryb2c') {
-            const statusObj = payload.Shipment?.Status || {};
-            eventStatus = statusObj.Status;
-            eventLocation = statusObj.StatusLocation;
-            eventTimeStr = statusObj.StatusDateTime || payload.Shipment?.PickUpDate;
-            eventCustomerUpdate = statusObj.Instructions;
-            estimatedDeliveryStr = payload.Shipment?.ExpectedDeliveryDate;
-          } else if (pending.provider === 'delhiveryb2b') {
-            eventStatus = payload.status;
-            eventLocation = payload.location;
-            eventTimeStr = payload.timestamp ? (typeof payload.timestamp === 'number' ? new Date(payload.timestamp).toISOString() : payload.timestamp) : null;
-            eventCustomerUpdate = payload.shipment_remark;
-            const dynamicDate = extractFirstValidCalendarDate(payload, DYNAMIC_EDD_KEYS);
-            estimatedDeliveryStr = dynamicDate ? dynamicDate.toISOString() : undefined;
-          }
+          const {
+            eventStatus,
+            eventLocation,
+            eventTimeStr,
+            eventCustomerUpdate,
+            estimatedDeliveryStr,
+          } = extractWebhookFieldsFromPending(pending.provider, payload);
 
           if (eventStatus) {
             const result = await processWebhookEventCore(
@@ -115,6 +105,7 @@ export async function GET(req: NextRequest) {
       select: {
         id: true,
         tracking_id: true,
+        official_tracking_id: true,
         service: true,
         current_status: true,
         updated_at: true,
@@ -130,6 +121,8 @@ export async function GET(req: NextRequest) {
     let failCount = 0;
     let trackingMorePolled = 0;
     const hasTrackingMoreKey = Boolean((process.env.TRACKINGMORE_API_KEY || '').trim());
+    const hasShadowfaxToken = Boolean((process.env.SHADOWFAX_API_TOKEN || '').trim());
+    const shadowfaxBatchShipments: typeof activeShipments = [];
 
     // 2. Process them in controlled batches
     // (Doing sequentially here to avoid rate-limiting the courier APIs prematurely)
@@ -155,6 +148,11 @@ export async function GET(req: NextRequest) {
         continue;
       }
 
+      if (mode === 'shadowfax_direct') {
+        shadowfaxBatchShipments.push(shipment);
+        continue;
+      }
+
       if (mode === 'trackingmore') {
         if (!hasTrackingMoreKey) {
           continue;
@@ -176,6 +174,35 @@ export async function GET(req: NextRequest) {
           successCount++;
         } catch (err: any) {
           console.error(`[CRON] Failed TrackingMore reconcile for ${shipment.tracking_id}:`, err.message);
+          failCount++;
+        }
+      }
+    }
+
+    // 3. Daily Shadowfax bulk reconciliation (chunks of 50 AWBs), falling back to single sync if absent
+    if (shadowfaxBatchShipments.length > 0 && hasShadowfaxToken) {
+      let bulkMap = new Map<string, Awaited<ReturnType<typeof bulkTrackShadowfax>> extends Map<string, infer V> ? V : never>();
+      try {
+        bulkMap = await bulkTrackShadowfax(
+          shadowfaxBatchShipments
+            .map((s) => s.official_tracking_id || '')
+            .filter(Boolean)
+        );
+      } catch (err: any) {
+        console.error('[CRON] Shadowfax bulkTrack failed, falling back to single sync:', err?.message || err);
+      }
+
+      for (const shipment of shadowfaxBatchShipments) {
+        const awbKey = (shipment.official_tracking_id || '').trim().toUpperCase();
+        const prefetched = awbKey ? bulkMap.get(awbKey) : undefined;
+        try {
+          await syncTracking(
+            shipment.id,
+            prefetched ? { prefetchedTrackingData: prefetched } : undefined
+          );
+          successCount++;
+        } catch (err: any) {
+          console.error(`[CRON] Failed Shadowfax sync for ${shipment.tracking_id}:`, err?.message || err);
           failCount++;
         }
       }

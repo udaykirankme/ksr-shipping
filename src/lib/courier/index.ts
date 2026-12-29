@@ -2,6 +2,8 @@ import { CourierProvider } from './types';
 import { DelhiveryB2CProvider } from './providers/delhivery-b2c';
 import { DelhiveryB2BProvider } from './providers/delhivery-b2b';
 import { DTDCProvider } from './providers/dtdc';
+import { ShadowfaxProvider } from './providers/shadowfax';
+import { SHADOWFAX_DIRECT_SLUGS } from './registry';
 
 export function getCourierProvider(serviceName: string | null | undefined): CourierProvider {
   if (!serviceName) {
@@ -17,6 +19,10 @@ export function getCourierProvider(serviceName: string | null | undefined): Cour
 
   if (normalizedService === 'delhiveryb2c' || normalizedService === 'delhivery') {
     return new DelhiveryB2CProvider();
+  }
+
+  if (SHADOWFAX_DIRECT_SLUGS.has(normalizedService)) {
+    return new ShadowfaxProvider();
   }
 
   if (normalizedService.includes('dtdc')) {

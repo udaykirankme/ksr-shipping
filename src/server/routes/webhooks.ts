@@ -1,13 +1,13 @@
 import crypto from 'crypto';
-import { isCancelledOrReturnedStatus } from '@/lib/courier/normalization';
-import { getTrackingMode, getTrackingMoreCode } from '@/lib/courier/registry';
+import { isCancelledOrReturnedStatus, normalizeDelhiveryStatus, normalizeShadowfaxStatus } from '@/lib/courier/normalization';
+import { SHADOWFAX_DIRECT_SLUGS, getTrackingMode, getTrackingMoreCode } from '@/lib/courier/registry';
+import { buildShadowfaxEventNote } from '@/lib/courier/providers/shadowfax';
 import { normalizeTrackingMorePayload } from '@/lib/courier/trackingmore-normalizer';
 import { applyTrackingMoreUpdate } from '@/server/services/trackingmore-sync';
 import { Router, Request, Response, NextFunction } from 'express';
 import { prisma } from '@/lib/db';
 import { parseBusinessDateTime, parseCalendarDate } from '@/lib/datetime';
 import { isDuplicateEvent, sanitizeCustomerHistoryNote, extractPackageIdentifier } from '@/lib/courier/identity';
-import { normalizeDelhiveryStatus } from '@/lib/courier/normalization';
 import { getStatusRank } from '@/lib/courier/types';
 import { registerBackgroundTask } from '@/lib/background-tasks';
 import { runWithShipmentLock } from '@/lib/concurrency';
@@ -30,10 +30,20 @@ const getB2BConfig = () => ({
   secret: process.env.DELHIVERY_B2B_WEBHOOK_SECRET || ''
 });
 
+const getShadowfaxWebhookConfig = () => ({
+  headerName: (process.env.SHADOWFAX_WEBHOOK_HEADER_NAME || 'Authorization').trim(),
+  secret: process.env.SHADOWFAX_WEBHOOK_SECRET || ''
+});
+
 // --- Authentication Middleware ---
-const verifyWebhookAuth = (type: 'b2c' | 'b2b') => {
+const verifyWebhookAuth = (type: 'b2c' | 'b2b' | 'shadowfax') => {
   return (req: Request, res: Response, next: NextFunction) => {
-    const config = type === 'b2c' ? getB2CConfig() : getB2BConfig();
+    const config =
+      type === 'b2c'
+        ? getB2CConfig()
+        : type === 'b2b'
+          ? getB2BConfig()
+          : getShadowfaxWebhookConfig();
 
     if (!config.headerName || !config.secret) {
       console.error(`[Webhook ${type}] Auth configuration missing on server.`);
@@ -54,8 +64,9 @@ const verifyWebhookAuth = (type: 'b2c' | 'b2b') => {
 
     const isMatch =
       cleanProvided === cleanSecret ||
-      cleanProvided.replace(/^Bearer\s+/i, '') === cleanSecret ||
-      cleanProvided === `Bearer ${cleanSecret}`;
+      cleanProvided.replace(/^(?:Bearer|Token)\s+/i, '') === cleanSecret ||
+      cleanProvided === `Bearer ${cleanSecret}` ||
+      cleanProvided === `Token ${cleanSecret}`;
 
     if (!isMatch) {
       console.warn(`[Webhook ${type}] Unauthorized attempt. Invalid or missing header: ${config.headerName}`);
@@ -75,6 +86,107 @@ const normalizeService = (serviceName: string | null | undefined): string => {
 
 
 
+export function extractShadowfaxWebhookFields(payload: any): {
+  awb: string;
+  eventStatus: string;
+  eventLocation?: string;
+  eventTimeStr?: string;
+  eventCustomerUpdate?: string;
+} {
+  const awb =
+    payload?.awb_number !== undefined && payload?.awb_number !== null
+      ? String(payload.awb_number).trim()
+      : '';
+  const eventStatusId =
+    payload?.event !== undefined && payload?.event !== null ? String(payload.event).trim() : '';
+  const statusDisplay =
+    payload?.status !== undefined && payload?.status !== null ? String(payload.status).trim() : '';
+  const eventStatus = eventStatusId || statusDisplay;
+
+  const eventLocation =
+    typeof payload?.current_location === 'string'
+      ? payload.current_location.trim() || undefined
+      : undefined;
+
+  let eventTimeStr: string | undefined;
+  const rawTs = payload?.event_timestamp;
+  if (typeof rawTs === 'number' && Number.isFinite(rawTs)) {
+    const ms = rawTs < 1e12 ? rawTs * 1000 : rawTs;
+    eventTimeStr = new Date(ms).toISOString();
+  } else if (rawTs !== undefined && rawTs !== null) {
+    const trimmedTs = String(rawTs).trim();
+    if (/^\d{10,13}$/.test(trimmedTs)) {
+      const numTs = Number(trimmedTs);
+      const ms = numTs < 1e12 ? numTs * 1000 : numTs;
+      eventTimeStr = new Date(ms).toISOString();
+    } else if (trimmedTs) {
+      eventTimeStr = trimmedTs;
+    }
+  }
+
+  const rawComments =
+    typeof payload?.comments === 'string' ? payload.comments.trim() : '';
+  const eventCustomerUpdate =
+    buildShadowfaxEventNote(eventStatusId, statusDisplay, rawComments) || undefined;
+
+  return {
+    awb,
+    eventStatus,
+    eventLocation,
+    eventTimeStr,
+    eventCustomerUpdate,
+  };
+}
+
+export function extractWebhookFieldsFromPending(provider: string, payload: any): {
+  eventStatus?: string;
+  eventLocation?: string;
+  eventTimeStr?: string;
+  eventCustomerUpdate?: string;
+  estimatedDeliveryStr?: string;
+} {
+  if (!payload || typeof payload !== 'object') return {};
+
+  if (provider === 'delhiveryb2c') {
+    const statusObj = payload.Shipment?.Status || {};
+    return {
+      eventStatus: statusObj.Status,
+      eventLocation: statusObj.StatusLocation,
+      eventTimeStr: statusObj.StatusDateTime || payload.Shipment?.PickUpDate,
+      eventCustomerUpdate: statusObj.Instructions,
+      estimatedDeliveryStr: payload.Shipment?.ExpectedDeliveryDate,
+    };
+  }
+
+  if (provider === 'delhiveryb2b') {
+    const dynamicDate = extractFirstValidCalendarDate(payload, DYNAMIC_EDD_KEYS);
+    return {
+      eventStatus: payload.status,
+      eventLocation: payload.location,
+      eventTimeStr: payload.timestamp
+        ? typeof payload.timestamp === 'number'
+          ? new Date(payload.timestamp).toISOString()
+          : payload.timestamp
+        : undefined,
+      eventCustomerUpdate: payload.shipment_remark,
+      estimatedDeliveryStr: dynamicDate ? dynamicDate.toISOString() : undefined,
+    };
+  }
+
+  if (provider === 'shadowfax') {
+    const extracted = extractShadowfaxWebhookFields(payload);
+    return {
+      eventStatus: extracted.eventStatus,
+      eventLocation: extracted.eventLocation,
+      eventTimeStr: extracted.eventTimeStr,
+      eventCustomerUpdate: extracted.eventCustomerUpdate,
+      estimatedDeliveryStr: undefined,
+    };
+  }
+
+  return {};
+}
+
 // Centralized core logic to update the shipment and prevent duplicates
 export const processWebhookEventCore = async (
   officialTrackingId: string,
@@ -88,9 +200,12 @@ export const processWebhookEventCore = async (
 ): Promise<{ status: number, message: string }> => {
   return runWithShipmentLock(officialTrackingId, async () => {
   try {
-    // 0. Normalize the status strictly using the shared function
+    // 0. Normalize the status strictly using the shared provider normalizer
     const eventStatusType = payload?.status_type || payload?.StatusType || undefined;
-    const normalizedStatus = normalizeDelhiveryStatus(eventStatus, eventCustomerUpdate, eventStatusType);
+    const normalizedStatus =
+      expectedServiceNormalized === 'shadowfax'
+        ? normalizeShadowfaxStatus(eventStatus, payload?.status)
+        : normalizeDelhiveryStatus(eventStatus, eventCustomerUpdate, eventStatusType);
 
     if (!officialTrackingId) {
       console.warn('[Webhook] Received payload without a valid tracking identifier.');
@@ -144,7 +259,11 @@ export const processWebhookEventCore = async (
 
     // 2. Verify the provider matches
     const shipmentServiceNormalized = normalizeService(shipment.service);
-    if (shipmentServiceNormalized !== expectedServiceNormalized) {
+    const providerMatches =
+      expectedServiceNormalized === 'shadowfax'
+        ? SHADOWFAX_DIRECT_SLUGS.has(shipmentServiceNormalized)
+        : shipmentServiceNormalized === expectedServiceNormalized;
+    if (!providerMatches) {
       console.warn(`[Webhook] Provider mismatch for ${officialTrackingId}. Expected ${expectedServiceNormalized}, found ${shipmentServiceNormalized}.`);
       return { status: 200, message: 'Event ignored (Provider mismatch)' };
     }
@@ -529,6 +648,60 @@ router.post('/delhivery/b2b', verifyWebhookAuth('b2b'), async (req: Request, res
     await processWebhookEvent(lrnum, 'delhiveryb2b', eventStatus, eventLocation, eventTimeStr, eventCustomerUpdate, estimatedDeliveryStr, payload, req, res);
   } catch (error) {
     console.error('[Webhook B2B] Unhandled error:', error);
+    res.status(500).json({ success: false, message: 'Internal Server Error' });
+  }
+});
+
+// ============================================================================
+// Shadowfax Direct Webhook Route
+// ============================================================================
+router.post(['/shadowfax', '/shadowfax/'], verifyWebhookAuth('shadowfax'), async (req: Request, res: Response) => {
+  try {
+    let payload = req.body;
+    if (typeof payload === 'string') {
+      try {
+        payload = JSON.parse(payload);
+      } catch (err) {
+        console.warn('[Webhook Shadowfax] Failed to parse JSON string payload:', err);
+      }
+    }
+
+    if (Array.isArray(payload)) {
+      payload = payload[0];
+    }
+
+    if (!payload || typeof payload !== 'object') {
+      console.warn('[Webhook Shadowfax] Empty or malformed payload received.');
+      return res.status(400).json({ success: false, message: 'Malformed payload' });
+    }
+
+    const { awb, eventStatus, eventLocation, eventTimeStr, eventCustomerUpdate } =
+      extractShadowfaxWebhookFields(payload);
+
+    if (!awb) {
+      console.warn('[Webhook Shadowfax] Missing awb_number in payload.');
+      return res.status(400).json({ success: false, message: 'Missing awb_number' });
+    }
+
+    if (!eventStatus) {
+      console.warn(`[Webhook Shadowfax] Missing event/status in payload for AWB ${awb}.`);
+      return res.status(400).json({ success: false, message: 'Missing event/status' });
+    }
+
+    await processWebhookEvent(
+      awb,
+      'shadowfax',
+      eventStatus,
+      eventLocation,
+      eventTimeStr,
+      eventCustomerUpdate,
+      undefined,
+      payload,
+      req,
+      res
+    );
+  } catch (error) {
+    console.error('[Webhook Shadowfax] Unhandled error:', error);
     res.status(500).json({ success: false, message: 'Internal Server Error' });
   }
 });
