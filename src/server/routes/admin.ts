@@ -2121,7 +2121,19 @@ router.put('/shipments/:id', async (req, res) => {
       return res.status(400).json({ success: false, message: 'profit_decision must be "zero" or "keep".' });
     }
 
-    const effectiveStatus = (updateData.current_status || current.current_status || '') as string;
+    const prevOfficialTrimmed = (current.official_tracking_id || '').trim();
+    const nextOfficialTrimmed = String(updateData.official_tracking_id || '').trim();
+    const officialIdChanged =
+      Boolean(nextOfficialTrimmed) &&
+      nextOfficialTrimmed.toUpperCase() !== prevOfficialTrimmed.toUpperCase();
+    const shouldResetCancelledOnAwbChange =
+      officialIdChanged &&
+      isCancelledStatus(current.current_status) &&
+      (!updateData.current_status || isCancelledStatus(updateData.current_status as string));
+
+    const effectiveStatus = shouldResetCancelledOnAwbChange
+      ? 'Shipment Created'
+      : ((updateData.current_status || current.current_status || '') as string);
     const paid = Number(updateData.paid_amount ?? current.paid_amount) || 0;
     const received = Number(updateData.received_amount ?? current.received_amount) || 0;
     const misc = Number(updateData.miscellaneous_charges ?? (current as any).miscellaneous_charges) || 0;
@@ -2130,7 +2142,12 @@ router.put('/shipments/:id', async (req, res) => {
     }
 
     const normalProfit = Math.round((received - paid - misc) * 100) / 100;
-    if (isCancelledOrReturnedStatus(effectiveStatus)) {
+    if (shouldResetCancelledOnAwbChange) {
+      updateData.current_status = 'Shipment Created';
+      updateData.profit = normalProfit;
+      updateData.profit_decision = null;
+      updateData.delivered_at = null;
+    } else if (isCancelledOrReturnedStatus(effectiveStatus)) {
       const statusChangedIntoCancelledOrReturned =
         Boolean(updateData.current_status) && isCancelledOrReturnedStatus(updateData.current_status as string);
       if (statusChangedIntoCancelledOrReturned) {
@@ -2200,6 +2217,29 @@ router.put('/shipments/:id', async (req, res) => {
       updateData.customer_id = linkedCustomerId;
     }
 
+    if (shouldResetCancelledOnAwbChange) {
+      await prisma.shipmentStatusHistory.deleteMany({
+        where: {
+          shipment_id: req.params.id,
+          updated_by: null,
+          OR: [
+            { status: { contains: 'cancel', mode: 'insensitive' } },
+            { status: { contains: 'canceled', mode: 'insensitive' } },
+          ],
+        },
+      });
+
+      await prisma.shipmentStatusHistory.create({
+        data: {
+          shipment_id: req.params.id,
+          status: 'Shipment Created',
+          occurred_at: new Date(),
+          updated_by: (req as any).user?.id || null,
+          note: `Official tracking updated (${prevOfficialTrimmed || 'none'} -> ${nextOfficialTrimmed})`,
+        },
+      });
+    }
+
     const shipment = await prisma.shipment.update({
       where: { id: req.params.id, version },
       data: {
@@ -2236,10 +2276,11 @@ router.put('/shipments/:id', async (req, res) => {
       (getTrackingMoreCode(shipment.service) === 'dpd' &&
         (shipment.receiver_pincode || '').trim() !== (current.receiver_pincode || '').trim());
 
+    const editMode = getTrackingMode(shipment.service);
     if (
       trackingIdentifierChanged &&
       shipment.official_tracking_id &&
-      getTrackingMode(shipment.service) === 'trackingmore'
+      editMode === 'trackingmore'
     ) {
       const syncResult = await registerAndSyncTrackingMore(shipment.id);
       if (syncResult) {
@@ -2250,6 +2291,29 @@ router.put('/shipments/:id', async (req, res) => {
         if (refreshed) {
           safeRevalidateShipments(shipment.id);
           return res.json({ success: true, data: refreshed });
+        }
+      }
+    } else if (
+      nextTrackingId !== prevTrackingId &&
+      shipment.official_tracking_id &&
+      (editMode === 'shadowfax_direct' || editMode === 'delhivery_direct')
+    ) {
+      if (editMode !== 'shadowfax_direct' || Boolean((process.env.SHADOWFAX_API_TOKEN || '').trim())) {
+        try {
+          await syncTracking(shipment.id);
+          const refreshed = await prisma.shipment.findUnique({
+            where: { id: shipment.id },
+            include: { history: { orderBy: [{ occurred_at: 'desc' }, { created_at: 'desc' }] } },
+          });
+          if (refreshed) {
+            safeRevalidateShipments(shipment.id);
+            return res.json({ success: true, data: refreshed });
+          }
+        } catch (directSyncErr: any) {
+          console.warn(
+            `[Admin PUT Shipment] Non-blocking direct sync warning for ${shipment.tracking_id}:`,
+            directSyncErr?.message || directSyncErr
+          );
         }
       }
     }

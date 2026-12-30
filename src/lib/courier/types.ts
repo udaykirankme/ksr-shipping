@@ -179,7 +179,7 @@ export function getStatusRank(status: string | null | undefined, note?: string |
     return 70;
   }
 
-  // In Transit / Vehicle Departed / Linehaul (Rank 60)
+  // In Transit / Vehicle Departed / Linehaul / Bag In Transit (Rank 60)
   if (
     s === 'vehicle departed' ||
     s === 'vehicle departed from client location' ||
@@ -187,10 +187,14 @@ export function getStatusRank(status: string | null | undefined, note?: string |
     s === 'left_origin' ||
     s === 'in transit' ||
     s === 'in_transit' ||
+    s === 'bag in transit' ||
+    s === 'bag_in_transit' ||
     s === 'dispatched' ||
     s === 'bag added to trip' ||
     s === 'bag received at facility' ||
+    s.includes('bag in transit') ||
     s.includes('linehaul') ||
+    n.includes('bag in transit') ||
     n.includes('linehaul') ||
     n.includes('vehicle departed') ||
     n.includes('left origin') ||

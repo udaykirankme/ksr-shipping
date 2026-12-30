@@ -1,4 +1,4 @@
-import { isCancelledOrReturnedStatus } from './normalization';
+import { isCancelledOrReturnedStatus, isCancelledStatus } from './normalization';
 import { prisma } from '@/lib/db';
 import { getCourierProvider } from './index';
 import { isDuplicateEvent } from './identity';
@@ -79,7 +79,33 @@ export async function syncTrackingCore(shipmentId: string, options?: SyncOptions
     }
 
     let newEventsInserted = 0;
-    const currentHistory = [...freshShipment.history];
+    let currentHistory = [...freshShipment.history];
+
+    // If DB is currently Cancelled from an older/replaced AWB, but the live carrier response
+    // for the current AWB is explicitly active (non-cancelled), clear stale automated Cancelled rows
+    // so historical replacement AWBs (whose scans may predate old cancellation timestamps) recover cleanly.
+    const liveCarrierHasCancel =
+      isCancelledStatus(trackingData.current_status) ||
+      trackingData.events.some((e) => isCancelledStatus(e.status));
+    if (
+      isCancelledStatus(freshShipment.current_status) &&
+      trackingData.events.length > 0 &&
+      !liveCarrierHasCancel
+    ) {
+      await tx.shipmentStatusHistory.deleteMany({
+        where: {
+          shipment_id: freshShipment.id,
+          updated_by: null,
+          OR: [
+            { status: { contains: 'cancel', mode: 'insensitive' } },
+            { status: { contains: 'canceled', mode: 'insensitive' } },
+          ],
+        },
+      });
+      currentHistory = currentHistory.filter(
+        (h) => !(h.updated_by === null && isCancelledStatus(h.status))
+      );
+    }
 
     // Insert only genuinely new events, avoid duplicates
     for (const event of trackingData.events) {
@@ -163,6 +189,19 @@ export async function syncTrackingCore(shipmentId: string, options?: SyncOptions
       }
       if (reconciliation.nextProfitDecision !== undefined) {
         updateData.profit_decision = reconciliation.nextProfitDecision;
+        if (
+          reconciliation.nextProfitDecision === null &&
+          freshShipment.profit_decision === 'zero'
+        ) {
+          const restoredProfit =
+            Math.round(
+              ((Number(freshShipment.received_amount) || 0) -
+                (Number(freshShipment.paid_amount) || 0) -
+                (Number((freshShipment as any).miscellaneous_charges) || 0)) *
+                100
+            ) / 100;
+          updateData.profit = restoredProfit;
+        }
       }
     } else if (isCancelledOrReturnedStatus(freshShipment.current_status) && !freshShipment.profit_decision) {
       updateData.profit_decision = 'pending';

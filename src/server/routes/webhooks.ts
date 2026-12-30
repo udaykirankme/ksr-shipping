@@ -404,6 +404,18 @@ export const processWebhookEventCore = async (
         }
         if (reconciliation.nextProfitDecision !== undefined) {
           updateData.profit_decision = reconciliation.nextProfitDecision;
+          if (
+            reconciliation.nextProfitDecision === null &&
+            freshShipment.profit_decision === 'zero'
+          ) {
+            updateData.profit =
+              Math.round(
+                ((Number(freshShipment.received_amount) || 0) -
+                  (Number(freshShipment.paid_amount) || 0) -
+                  (Number((freshShipment as any).miscellaneous_charges) || 0)) *
+                  100
+              ) / 100;
+          }
         }
       } else if (isCancelledOrReturnedStatus(freshShipment.current_status) && !freshShipment.profit_decision) {
         updateData.profit_decision = 'pending';
