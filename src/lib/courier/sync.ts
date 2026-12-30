@@ -203,8 +203,27 @@ export async function syncTrackingCore(shipmentId: string, options?: SyncOptions
           updateData.profit = restoredProfit;
         }
       }
-    } else if (isCancelledOrReturnedStatus(freshShipment.current_status) && !freshShipment.profit_decision) {
-      updateData.profit_decision = 'pending';
+    } else {
+      const effectiveStatus = freshShipment.current_status;
+      if (isCancelledOrReturnedStatus(effectiveStatus)) {
+        const hasGenuineCancelOrReturn =
+          !isCancelledStatus(effectiveStatus) ||
+          currentHistory.some((h) => isCancelledStatus(h.status));
+        if (hasGenuineCancelOrReturn && !freshShipment.profit_decision) {
+          updateData.profit_decision = 'pending';
+        }
+      } else if (freshShipment.profit_decision) {
+        updateData.profit_decision = null;
+        if (freshShipment.profit_decision === 'zero') {
+          updateData.profit =
+            Math.round(
+              ((Number(freshShipment.received_amount) || 0) -
+                (Number(freshShipment.paid_amount) || 0) -
+                (Number((freshShipment as any).miscellaneous_charges) || 0)) *
+                100
+            ) / 100;
+        }
+      }
     }
 
     // Update location from the chronologically latest event if newer than maxDbDate or first sync

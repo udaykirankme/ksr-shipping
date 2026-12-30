@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { isCancelledOrReturnedStatus, normalizeDelhiveryStatus, normalizeShadowfaxStatus } from '@/lib/courier/normalization';
+import { isCancelledOrReturnedStatus, isCancelledStatus, normalizeDelhiveryStatus, normalizeShadowfaxStatus } from '@/lib/courier/normalization';
 import { SHADOWFAX_DIRECT_SLUGS, getTrackingMode, getTrackingMoreCode } from '@/lib/courier/registry';
 import { buildShadowfaxEventNote } from '@/lib/courier/providers/shadowfax';
 import { normalizeTrackingMorePayload } from '@/lib/courier/trackingmore-normalizer';
@@ -417,8 +417,28 @@ export const processWebhookEventCore = async (
               ) / 100;
           }
         }
-      } else if (isCancelledOrReturnedStatus(freshShipment.current_status) && !freshShipment.profit_decision) {
-        updateData.profit_decision = 'pending';
+      } else {
+        const effectiveStatus = freshShipment.current_status;
+        if (isCancelledOrReturnedStatus(effectiveStatus)) {
+          const hasGenuineCancelOrReturn =
+            !isCancelledStatus(effectiveStatus) ||
+            isCancelledStatus(normalizedStatus) ||
+            existingHistory.some((h) => isCancelledStatus(h.status));
+          if (hasGenuineCancelOrReturn && !freshShipment.profit_decision) {
+            updateData.profit_decision = 'pending';
+          }
+        } else if (freshShipment.profit_decision) {
+          updateData.profit_decision = null;
+          if (freshShipment.profit_decision === 'zero') {
+            updateData.profit =
+              Math.round(
+                ((Number(freshShipment.received_amount) || 0) -
+                  (Number(freshShipment.paid_amount) || 0) -
+                  (Number((freshShipment as any).miscellaneous_charges) || 0)) *
+                  100
+              ) / 100;
+          }
+        }
       }
 
       if (isNewerOrEqual) {

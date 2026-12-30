@@ -100,7 +100,19 @@ export function reconcileShipmentStatusFromHistory(
   const { highestAchievedEvent, chronologicallyLatestEvent } =
     selectTargetFromPool(history);
 
+  const existingCancelled = isCancelledStatus(currentStatus);
+
   if (history.length === 0) {
+    if (existingCancelled) {
+      return {
+        shouldUpdate: true,
+        nextStatus: 'Shipment Created',
+        nextProfitDecision: null,
+        shouldClearDeliveredAt: Boolean(deliveredAt),
+        highestAchievedEvent: null,
+        chronologicallyLatestEvent: null,
+      };
+    }
     return {
       shouldUpdate: false,
       nextStatus: currentStatus,
@@ -109,9 +121,7 @@ export function reconcileShipmentStatusFromHistory(
     };
   }
 
-  const existingCancelled = isCancelledStatus(currentStatus);
-
-  // Check if a Cancelled shipment has newer valid non-cancelled carrier progress
+  // Strictly tie Cancelled status to an actual cancelled event in history
   if (existingCancelled) {
     const cancelledEvents = history
       .filter((evt) => isCancelledStatus(evt.status))
@@ -120,6 +130,53 @@ export function reconcileShipmentStatusFromHistory(
       cancelledEvents.length > 0
         ? cancelledEvents[cancelledEvents.length - 1]
         : null;
+
+    // No cancelled event in history at all -> recover unconditionally from current history
+    if (!latestCancelledEvent) {
+      const recovered = selectTargetFromPool(history);
+      const recHighRank = recovered.highestAchievedEvent
+        ? getStatusRank(
+            recovered.highestAchievedEvent.status,
+            recovered.highestAchievedEvent.note
+          )
+        : 0;
+      const recLatestRank = recovered.chronologicallyLatestEvent
+        ? getStatusRank(
+            recovered.chronologicallyLatestEvent.status,
+            recovered.chronologicallyLatestEvent.note
+          )
+        : 0;
+      const recHasDelivered =
+        recHighRank >= 100 &&
+        !isCancelledOrReturnedStatus(recovered.highestAchievedEvent?.status);
+
+      let chosen = recovered.highestAchievedEvent;
+      if (
+        !recHasDelivered &&
+        recovered.chronologicallyLatestEvent &&
+        recLatestRank >= 60 &&
+        recLatestRank < 100 &&
+        chosen &&
+        recovered.chronologicallyLatestEvent.status !== chosen.status
+      ) {
+        chosen = recovered.chronologicallyLatestEvent;
+      }
+
+      const nextStatus = chosen?.status || 'Shipment Created';
+      const isDelivered = nextStatus.trim().toLowerCase() === 'delivered';
+      return {
+        shouldUpdate: true,
+        nextStatus,
+        nextDeliveredAt:
+          isDelivered && !deliveredAt && chosen ? chosen.occurred_at : undefined,
+        nextProfitDecision: isCancelledOrReturnedStatus(nextStatus)
+          ? 'pending'
+          : null,
+        shouldClearDeliveredAt: !isDelivered && Boolean(deliveredAt),
+        highestAchievedEvent: chosen,
+        chronologicallyLatestEvent: recovered.chronologicallyLatestEvent,
+      };
+    }
 
     const latestIsActiveCarrierProgress =
       Boolean(chronologicallyLatestEvent) &&
@@ -131,17 +188,14 @@ export function reconcileShipmentStatusFromHistory(
 
     const hasNewerActiveAfterCancel =
       latestIsActiveCarrierProgress &&
-      (!latestCancelledEvent ||
-        compareEventsChronological(chronologicallyLatestEvent!, latestCancelledEvent) > 0);
+      compareEventsChronological(chronologicallyLatestEvent!, latestCancelledEvent) > 0;
 
     if (hasNewerActiveAfterCancel) {
-      const recoveryPool = latestCancelledEvent
-        ? history.filter(
-            (evt) =>
-              !isCancelledStatus(evt.status) &&
-              compareEventsChronological(evt, latestCancelledEvent) > 0
-          )
-        : history.filter((evt) => !isCancelledStatus(evt.status));
+      const recoveryPool = history.filter(
+        (evt) =>
+          !isCancelledStatus(evt.status) &&
+          compareEventsChronological(evt, latestCancelledEvent) > 0
+      );
 
       const hasCarrierAdvance = recoveryPool.some(
         (evt) =>

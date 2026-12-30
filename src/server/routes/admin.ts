@@ -30,7 +30,7 @@ import {
 import { pushService } from '../push-service';
 import { revalidatePath } from 'next/cache';
 import { isDelhiveryService } from '@/lib/courier/aggregation';
-import { isCancelledOrReturnedStatus, isCancelledStatus } from '@/lib/courier/normalization';
+import { isCancelledOrReturnedStatus } from '@/lib/courier/normalization';
 import { DYNAMIC_EDD_KEYS, extractFirstValidCalendarDate } from '@/lib/courier/date-extraction';
 import {
   SHADOWFAX_DIRECT_SLUGS,
@@ -1587,9 +1587,11 @@ router.post('/shipments/bulk-update-tracking', async (req, res) => {
 
     for (const item of rowsToUpdate) {
       try {
-        const wasCancelled = isCancelledStatus(item.shipment.current_status);
+        const wasZeroedByCancel =
+          item.shipment.profit_decision === 'zero' ||
+          isCancelledOrReturnedStatus(item.shipment.current_status);
         const restoredNormalProfit =
-          wasCancelled && item.shipment.profit_decision === 'zero'
+          wasZeroedByCancel && item.shipment.profit_decision === 'zero'
             ? Math.round(
                 ((Number(item.shipment.received_amount) || 0) -
                   (Number(item.shipment.paid_amount) || 0) -
@@ -1599,43 +1601,32 @@ router.post('/shipments/bulk-update-tracking', async (req, res) => {
             : undefined;
 
         const updatedRow = await prisma.$transaction(async (tx) => {
-          if (wasCancelled) {
-            // Clear stale carrier-generated Cancelled history rows from the replaced AWB
-            await tx.shipmentStatusHistory.deleteMany({
-              where: {
-                shipment_id: item.shipment.id,
-                updated_by: null,
-                OR: [
-                  { status: { contains: 'cancel', mode: 'insensitive' } },
-                  { status: { contains: 'canceled', mode: 'insensitive' } },
-                ],
-              },
-            });
+          // Wipe ALL existing ShipmentStatusHistory rows whenever official_tracking_id changes
+          await tx.shipmentStatusHistory.deleteMany({
+            where: {
+              shipment_id: item.shipment.id,
+            },
+          });
 
-            await tx.shipmentStatusHistory.create({
-              data: {
-                shipment_id: item.shipment.id,
-                status: 'Shipment Created',
-                occurred_at: new Date(),
-                updated_by: adminUserId,
-                note: `Official tracking updated (${item.oldOfficialId || 'none'} -> ${item.newOfficialId})`,
-              },
-            });
-          }
+          await tx.shipmentStatusHistory.create({
+            data: {
+              shipment_id: item.shipment.id,
+              status: 'Shipment Created',
+              occurred_at: new Date(),
+              updated_by: adminUserId,
+              note: `Official tracking updated (${item.oldOfficialId || 'none'} -> ${item.newOfficialId})`,
+            },
+          });
 
           return tx.shipment.update({
             where: { id: item.shipment.id },
             data: {
               official_tracking_id: item.newOfficialId,
+              current_status: 'Shipment Created',
+              profit_decision: null,
+              delivered_at: null,
               version: { increment: 1 },
-              ...(wasCancelled
-                ? {
-                    current_status: 'Shipment Created',
-                    profit_decision: null,
-                    delivered_at: null,
-                    ...(restoredNormalProfit !== undefined ? { profit: restoredNormalProfit } : {}),
-                  }
-                : {}),
+              ...(restoredNormalProfit !== undefined ? { profit: restoredNormalProfit } : {}),
             },
             select: {
               id: true,
@@ -2126,12 +2117,8 @@ router.put('/shipments/:id', async (req, res) => {
     const officialIdChanged =
       Boolean(nextOfficialTrimmed) &&
       nextOfficialTrimmed.toUpperCase() !== prevOfficialTrimmed.toUpperCase();
-    const shouldResetCancelledOnAwbChange =
-      officialIdChanged &&
-      isCancelledStatus(current.current_status) &&
-      (!updateData.current_status || isCancelledStatus(updateData.current_status as string));
 
-    const effectiveStatus = shouldResetCancelledOnAwbChange
+    const effectiveStatus = officialIdChanged
       ? 'Shipment Created'
       : ((updateData.current_status || current.current_status || '') as string);
     const paid = Number(updateData.paid_amount ?? current.paid_amount) || 0;
@@ -2142,7 +2129,7 @@ router.put('/shipments/:id', async (req, res) => {
     }
 
     const normalProfit = Math.round((received - paid - misc) * 100) / 100;
-    if (shouldResetCancelledOnAwbChange) {
+    if (officialIdChanged) {
       updateData.current_status = 'Shipment Created';
       updateData.profit = normalProfit;
       updateData.profit_decision = null;
@@ -2217,43 +2204,39 @@ router.put('/shipments/:id', async (req, res) => {
       updateData.customer_id = linkedCustomerId;
     }
 
-    if (shouldResetCancelledOnAwbChange) {
-      await prisma.shipmentStatusHistory.deleteMany({
-        where: {
-          shipment_id: req.params.id,
-          updated_by: null,
-          OR: [
-            { status: { contains: 'cancel', mode: 'insensitive' } },
-            { status: { contains: 'canceled', mode: 'insensitive' } },
-          ],
-        },
-      });
+    const shipment = await prisma.$transaction(async (tx) => {
+      if (officialIdChanged) {
+        // Wipe ALL existing ShipmentStatusHistory rows when official_tracking_id changes
+        await tx.shipmentStatusHistory.deleteMany({
+          where: { shipment_id: req.params.id },
+        });
 
-      await prisma.shipmentStatusHistory.create({
-        data: {
-          shipment_id: req.params.id,
-          status: 'Shipment Created',
-          occurred_at: new Date(),
-          updated_by: (req as any).user?.id || null,
-          note: `Official tracking updated (${prevOfficialTrimmed || 'none'} -> ${nextOfficialTrimmed})`,
-        },
-      });
-    }
-
-    const shipment = await prisma.shipment.update({
-      where: { id: req.params.id, version },
-      data: {
-        ...updateData,
-        version: { increment: 1 }
-      },
-      include: {
-        history: {
-          orderBy: [
-            { occurred_at: 'desc' },
-            { created_at: 'desc' }
-          ]
-        }
+        await tx.shipmentStatusHistory.create({
+          data: {
+            shipment_id: req.params.id,
+            status: 'Shipment Created',
+            occurred_at: new Date(),
+            updated_by: (req as any).user?.id || null,
+            note: `Official tracking updated (${prevOfficialTrimmed || 'none'} -> ${nextOfficialTrimmed})`,
+          },
+        });
       }
+
+      return tx.shipment.update({
+        where: { id: req.params.id, version },
+        data: {
+          ...updateData,
+          version: { increment: 1 }
+        },
+        include: {
+          history: {
+            orderBy: [
+              { occurred_at: 'desc' },
+              { created_at: 'desc' }
+            ]
+          }
+        }
+      });
     });
 
     if (medium !== undefined) {
@@ -2263,6 +2246,54 @@ router.put('/shipments/:id', async (req, res) => {
         req.params.id
       );
       (shipment as any).medium = medium;
+    }
+
+    if (officialIdChanged && shipment.official_tracking_id) {
+      try {
+        const pendingEvents = await prisma.pendingWebhookEvent.findMany({
+          where: {
+            official_tracking_id: { equals: shipment.official_tracking_id, mode: 'insensitive' },
+          },
+          orderBy: { created_at: 'asc' },
+        });
+
+        if (pendingEvents.length > 0) {
+          const { extractWebhookFieldsFromPending, processWebhookEventCore } = await import('./webhooks');
+          for (const pending of pendingEvents) {
+            try {
+              const payload = pending.payload as any;
+              const {
+                eventStatus,
+                eventLocation,
+                eventTimeStr,
+                eventCustomerUpdate,
+                estimatedDeliveryStr,
+              } = extractWebhookFieldsFromPending(pending.provider, payload);
+
+              if (eventStatus) {
+                const replayRes = await processWebhookEventCore(
+                  shipment.official_tracking_id,
+                  pending.provider,
+                  eventStatus,
+                  eventLocation,
+                  eventTimeStr,
+                  eventCustomerUpdate,
+                  estimatedDeliveryStr,
+                  payload
+                );
+
+                if (replayRes.status >= 200 && replayRes.status < 300) {
+                  await prisma.pendingWebhookEvent.delete({ where: { id: pending.id } });
+                }
+              }
+            } catch (pendingErr) {
+              console.warn(`[Admin PUT Shipment] Pending webhook replay failed for ${shipment.tracking_id}:`, pendingErr);
+            }
+          }
+        }
+      } catch (pendingLookupErr) {
+        console.warn(`[Admin PUT Shipment] Failed pending webhook lookup for ${shipment.official_tracking_id}:`, pendingLookupErr);
+      }
     }
 
     const prevTrackingId = (current.official_tracking_id || '').trim().toUpperCase();
