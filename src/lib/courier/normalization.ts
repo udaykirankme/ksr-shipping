@@ -201,10 +201,23 @@ const SHADOWFAX_STATUS_MAP: Record<string, KSRTrackingStatus | string> = {
   in_transit: 'In Transit',
   recd_at_fwd_hub: 'At Hub',
   received_at_forward_hub: 'At Hub',
+  recd_at_rev_hub: 'At Hub',
+  received_at_reverse_hub: 'At Hub',
+  recd_at_hub: 'At Hub',
+  received_at_hub: 'At Hub',
+  inscan_at_hub: 'At Hub',
+  inscan: 'At Hub',
   recd_at_dest_hub: 'At Hub',
   recd_at_dc: 'At Hub',
   recd_at_fwd_dc: 'At Hub',
   reached_at_hub: 'At Hub',
+  item_added_to_bag: 'In Transit',
+  added_to_bag: 'In Transit',
+  added_to_manifest_bag: 'In Transit',
+  bagged: 'In Transit',
+  item_bagged: 'In Transit',
+  linehaul_in_transit: 'In Transit',
+  in_linehaul: 'In Transit',
   assigned_for_delivery: 'Out For Delivery',
   out_for_delivery: 'Out For Delivery',
   ofd: 'Out For Delivery',
@@ -1305,6 +1318,12 @@ export function resolveCustomerEligibleUpdate(
  * Checks whether a shipment status represents a Cancelled or Returned journey.
  * Shipments with these statuses must never have their profit added to profits.
  */
+export function isCancelledStatus(status?: string | null): boolean {
+  if (!status) return false;
+  const s = status.trim().toLowerCase();
+  return s === 'cancelled' || s === 'canceled' || s.includes('cancel');
+}
+
 export function isCancelledOrReturnedStatus(status?: string | null): boolean {
   if (!status) return false;
   const s = status.trim().toLowerCase();

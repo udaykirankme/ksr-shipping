@@ -3,8 +3,9 @@
 import { Fragment, useState, useEffect, useRef, useCallback, useMemo } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Plus, Search, RefreshCw, Trash2, Download, Calendar, X, AlertTriangle, Upload } from "lucide-react";
+import { Plus, Search, RefreshCw, Trash2, Download, Calendar, X, AlertTriangle, Upload, FileEdit } from "lucide-react";
 import { BulkUploadModal } from "./bulk-upload-modal";
+import { BulkEditTrackingModal } from "./bulk-edit-tracking-modal";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -124,6 +125,7 @@ export function ShipmentListClient({
   const [endDateFilter, setEndDateFilter] = useState(() => searchParams.get('endDate') || '');
   const [exportOpen, setExportOpen] = useState(false);
   const [bulkUploadOpen, setBulkUploadOpen] = useState(false);
+  const [bulkEditTrackingOpen, setBulkEditTrackingOpen] = useState(false);
   const [navigatingId, setNavigatingId] = useState<string | null>(null);
   const exportRef = useRef<HTMLDivElement | null>(null);
   const exportButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -778,6 +780,17 @@ const handleStatusFilterChange = (val: string) => {
             type="button"
             variant="outline"
             size="sm"
+            onClick={() => setBulkEditTrackingOpen(true)}
+            className="gap-1.5 h-9 sm:h-10 px-3 sm:px-4 border-orange-200 text-orange-700 hover:bg-orange-50 text-xs sm:text-sm font-semibold sm:font-medium shrink-0"
+          >
+            <FileEdit className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+            <span>Bulk Edit AWBs</span>
+          </Button>
+
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
             onClick={() => setBulkUploadOpen(true)}
             className="gap-1.5 h-9 sm:h-10 px-3 sm:px-4 border-orange-200 text-orange-700 hover:bg-orange-50 text-xs sm:text-sm font-semibold sm:font-medium shrink-0"
           >
@@ -1090,6 +1103,12 @@ const handleStatusFilterChange = (val: string) => {
         open={bulkUploadOpen}
         onClose={() => setBulkUploadOpen(false)}
         onImported={handleRefresh}
+      />
+
+      <BulkEditTrackingModal
+        open={bulkEditTrackingOpen}
+        onClose={() => setBulkEditTrackingOpen(false)}
+        onUpdated={handleRefresh}
       />
 
       <TrackingAlertModal

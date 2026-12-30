@@ -2,7 +2,8 @@ import { isCancelledOrReturnedStatus } from './normalization';
 import { prisma } from '@/lib/db';
 import { getCourierProvider } from './index';
 import { isDuplicateEvent } from './identity';
-import { TrackingEvent, TrackingResponse, getStatusRank } from './types';
+import { TrackingEvent, TrackingResponse } from './types';
+import { reconcileShipmentStatusFromHistory } from './status-reconciler';
 import { parseCalendarDate } from '@/lib/datetime';
 import { runWithShipmentLock } from '@/lib/concurrency';
 
@@ -111,45 +112,14 @@ export async function syncTrackingCore(shipmentId: string, options?: SyncOptions
       }
     }
 
-    // Determine highest milestone and latest chronological update from ALL history
-    let highestAchievedEvent: any = null;
-    let chronologicallyLatestEvent: any = null;
-
-    for (const event of currentHistory) {
-      if (!event) continue;
-
-      const evtTime = event.occurred_at.getTime();
-      const latestTime = chronologicallyLatestEvent?.occurred_at.getTime() ?? -1;
-      const evtCreated = event.created_at ? event.created_at.getTime() : 0;
-      const latestCreated = chronologicallyLatestEvent?.created_at ? chronologicallyLatestEvent.created_at.getTime() : 0;
-      if (
-        !chronologicallyLatestEvent ||
-        evtTime > latestTime ||
-        (evtTime === latestTime && evtCreated >= latestCreated)
-      ) {
-        chronologicallyLatestEvent = event;
-      }
-
-      if (!highestAchievedEvent) {
-        highestAchievedEvent = event;
-      } else {
-        const currentRank = getStatusRank(highestAchievedEvent.status, highestAchievedEvent.note);
-        const newRank = getStatusRank(event.status, event.note);
-        const highCreated = highestAchievedEvent.created_at ? highestAchievedEvent.created_at.getTime() : 0;
-
-        if (newRank > currentRank) {
-          highestAchievedEvent = event;
-        } else if (
-          newRank === currentRank &&
-          (evtTime > highestAchievedEvent.occurred_at.getTime() ||
-            (evtTime === highestAchievedEvent.occurred_at.getTime() && evtCreated > highCreated))
-        ) {
-          if (newRank < 100 || event.status === highestAchievedEvent.status) {
-            highestAchievedEvent = event;
-          }
-        }
-      }
-    }
+    // Reconcile status and chronological state from ALL history via shared reconciler
+    const reconciliation = reconcileShipmentStatusFromHistory({
+      currentStatus: freshShipment.current_status,
+      customerUpdate: freshShipment.customer_update,
+      deliveredAt: freshShipment.delivered_at,
+      history: currentHistory,
+    });
+    const { chronologicallyLatestEvent } = reconciliation;
 
     const updateData: any = {};
     
@@ -184,53 +154,15 @@ export async function syncTrackingCore(shipmentId: string, options?: SyncOptions
       }
     }
 
-    // Update status if higher milestone achieved OR active transit/OFD progressed after OFD/exception
-    const existingRank = getStatusRank(freshShipment.current_status, freshShipment.customer_update);
-    const highestRank = highestAchievedEvent ? getStatusRank(highestAchievedEvent.status, highestAchievedEvent.note) : 0;
-    const latestRank = chronologicallyLatestEvent
-      ? getStatusRank(chronologicallyLatestEvent.status, chronologicallyLatestEvent.note)
-      : 0;
-    const isExistingDelivered = freshShipment.current_status.trim().toLowerCase() === 'delivered';
-    const hasDeliveredHistory =
-      highestRank >= 100 && !isCancelledOrReturnedStatus(highestAchievedEvent?.status);
-
-    let nextTargetEvent = highestAchievedEvent;
-    let nextTargetRank = highestRank;
-    const allowActiveRegressionTransition =
-      !isExistingDelivered &&
-      !hasDeliveredHistory &&
-      Boolean(chronologicallyLatestEvent) &&
-      latestRank >= 60 &&
-      latestRank < 100 &&
-      (!isCancelledOrReturnedStatus(freshShipment.current_status) ||
-        isCancelledOrReturnedStatus(chronologicallyLatestEvent.status)) &&
-      chronologicallyLatestEvent.status !== freshShipment.current_status;
-    if (allowActiveRegressionTransition) {
-      nextTargetEvent = chronologicallyLatestEvent;
-      nextTargetRank = latestRank;
-    }
-
-    if (
-      nextTargetEvent &&
-      (nextTargetRank > existingRank ||
-        (nextTargetRank === existingRank &&
-          nextTargetEvent.status !== freshShipment.current_status &&
-          nextTargetRank < 100) ||
-        allowActiveRegressionTransition)
-    ) {
-      updateData.current_status = nextTargetEvent.status;
-      if (
-        nextTargetEvent.status.trim().toLowerCase() === 'delivered' &&
-        !freshShipment.delivered_at
-      ) {
-        updateData.delivered_at = nextTargetEvent.occurred_at;
+    if (reconciliation.shouldUpdate) {
+      updateData.current_status = reconciliation.nextStatus;
+      if (reconciliation.nextDeliveredAt) {
+        updateData.delivered_at = reconciliation.nextDeliveredAt;
+      } else if (reconciliation.shouldClearDeliveredAt) {
+        updateData.delivered_at = null;
       }
-      if (isCancelledOrReturnedStatus(nextTargetEvent.status)) {
-        if (!isCancelledOrReturnedStatus(freshShipment.current_status) || !freshShipment.profit_decision) {
-          updateData.profit_decision = 'pending';
-        }
-      } else if (isCancelledOrReturnedStatus(freshShipment.current_status)) {
-        updateData.profit_decision = null;
+      if (reconciliation.nextProfitDecision !== undefined) {
+        updateData.profit_decision = reconciliation.nextProfitDecision;
       }
     } else if (isCancelledOrReturnedStatus(freshShipment.current_status) && !freshShipment.profit_decision) {
       updateData.profit_decision = 'pending';

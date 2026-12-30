@@ -1,5 +1,6 @@
 import { apiFetch, API_HOST } from './api-client';
 import type { BulkShipmentInputRow, BulkUploadResult } from './bulk-shipments';
+import type { BulkEditTrackingInputRow, BulkEditTrackingResult } from './bulk-tracking-edit';
 const API_BASE = `${API_HOST}/api/admin`;
 
 export const shipmentService = {
@@ -193,6 +194,20 @@ export const shipmentService = {
       body: JSON.stringify({ rows }),
     });
     return res as BulkUploadResult;
+  },
+
+  async bulkUpdateTrackingIds(payload: {
+    rows: BulkEditTrackingInputRow[];
+    dryRun?: boolean;
+    autoSync?: boolean;
+  }): Promise<BulkEditTrackingResult> {
+    const res = await apiFetch(`${API_BASE}/shipments/bulk-update-tracking`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify(payload),
+    });
+    return res as BulkEditTrackingResult;
   },
 
   async getTrackingAlerts(): Promise<{

@@ -8,7 +8,7 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { prisma } from '@/lib/db';
 import { parseBusinessDateTime, parseCalendarDate } from '@/lib/datetime';
 import { isDuplicateEvent, sanitizeCustomerHistoryNote, extractPackageIdentifier } from '@/lib/courier/identity';
-import { getStatusRank } from '@/lib/courier/types';
+import { reconcileShipmentStatusFromHistory } from '@/lib/courier/status-reconciler';
 import { registerBackgroundTask } from '@/lib/background-tasks';
 import { runWithShipmentLock } from '@/lib/concurrency';
 import { DYNAMIC_EDD_KEYS, STATIC_SLA_KEYS, extractFirstValidCalendarDate, isStaticSlaEcho } from '@/lib/courier/date-extraction';
@@ -307,6 +307,7 @@ export const processWebhookEventCore = async (
           paid_amount: true,
           miscellaneous_charges: true,
           profit_decision: true,
+          delivered_at: true,
           estimated_delivery: true,
           num_packages: true,
         }
@@ -344,14 +345,25 @@ export const processWebhookEventCore = async (
         return { status: 200, message: 'Event already recorded', needsMultiBoxReconciliation: false };
       }
 
-      // Event Ordering Check - Find latest known event
-      const latestHistory = await tx.shipmentStatusHistory.findFirst({
+      // Load history inside row lock for chronological check & milestone reconciliation
+      const existingHistory = await tx.shipmentStatusHistory.findMany({
         where: { shipment_id: freshShipment.id },
-        orderBy: { occurred_at: 'desc' },
-        select: { occurred_at: true }
+        select: {
+          status: true,
+          note: true,
+          location: true,
+          occurred_at: true,
+          created_at: true,
+          updated_by: true,
+        },
+        orderBy: [{ occurred_at: 'desc' }, { created_at: 'desc' }],
       });
 
-      const isNewerOrEqual = !latestHistory || occurredAt.getTime() >= latestHistory.occurred_at.getTime();
+      const latestExistingOccurredAt = existingHistory[0]?.occurred_at ?? null;
+      const isNewerOrEqual =
+        !latestExistingOccurredAt || occurredAt.getTime() >= latestExistingOccurredAt.getTime();
+
+      const nowAtInsert = new Date();
 
       // Update the Database
       const updateData: any = {
@@ -365,42 +377,33 @@ export const processWebhookEventCore = async (
         }
       };
 
-      const currentRank = getStatusRank(freshShipment.current_status, freshShipment.customer_update);
-      const newRank = getStatusRank(normalizedStatus, finalNote);
+      const reconciliation = reconcileShipmentStatusFromHistory({
+        currentStatus: freshShipment.current_status,
+        customerUpdate: freshShipment.customer_update,
+        deliveredAt: freshShipment.delivered_at,
+        history: [
+          ...existingHistory,
+          {
+            status: normalizedStatus,
+            note: finalNote,
+            location: eventLocation || null,
+            occurred_at: occurredAt,
+            created_at: nowAtInsert,
+            updated_by: null,
+          },
+        ],
+      });
 
-      let shouldUpdateStatus = false;
-      if (newRank > currentRank) {
-        shouldUpdateStatus = true; // Always upgrade to a higher milestone, even if event is chronologically older
-      } else if (newRank === currentRank) {
-        // Tie-breaker goes to the chronologically newer event, EXCEPT if it's a different terminal status
-        if (isNewerOrEqual && (newRank < 100 || normalizedStatus === freshShipment.current_status)) {
-          shouldUpdateStatus = true; 
-        }
-      } else if (
-        isNewerOrEqual &&
-        currentRank < 100 &&
-        newRank >= 60 &&
-        (!isCancelledOrReturnedStatus(freshShipment.current_status) ||
-          isCancelledOrReturnedStatus(normalizedStatus)) &&
-        normalizedStatus !== freshShipment.current_status
-      ) {
-        // Allow active non-delivered shipments to transition from Out For Delivery back to In Transit
-        // without letting generic In Transit scans overwrite a Return/Cancelled status.
-        shouldUpdateStatus = true;
-      }
-
-      if (shouldUpdateStatus) {
-        updateData.current_status = normalizedStatus;
+      if (reconciliation.shouldUpdate) {
+        updateData.current_status = reconciliation.nextStatus;
         updateData.version = { increment: 1 };
-        if (normalizedStatus.toLowerCase() === 'delivered') {
-          updateData.delivered_at = occurredAt;
+        if (reconciliation.nextDeliveredAt) {
+          updateData.delivered_at = reconciliation.nextDeliveredAt;
+        } else if (reconciliation.shouldClearDeliveredAt) {
+          updateData.delivered_at = null;
         }
-        if (isCancelledOrReturnedStatus(normalizedStatus)) {
-          if (!isCancelledOrReturnedStatus(freshShipment.current_status) || !freshShipment.profit_decision) {
-            updateData.profit_decision = 'pending';
-          }
-        } else if (isCancelledOrReturnedStatus(freshShipment.current_status)) {
-          updateData.profit_decision = null;
+        if (reconciliation.nextProfitDecision !== undefined) {
+          updateData.profit_decision = reconciliation.nextProfitDecision;
         }
       } else if (isCancelledOrReturnedStatus(freshShipment.current_status) && !freshShipment.profit_decision) {
         updateData.profit_decision = 'pending';

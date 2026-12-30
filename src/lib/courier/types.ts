@@ -159,12 +159,27 @@ export function getStatusRank(status: string | null | undefined, note?: string |
     return 80;
   }
 
-  // At Hub (Rank 70)
-  if (s === 'at hub' || s === 'arrived at hub' || s === 'arrived at destination hub' || s === 'reached_destination' || s === 'reached destination') {
+  // At Hub / Hub Receipt (Rank 70)
+  if (
+    s === 'at hub' ||
+    s === 'arrived at hub' ||
+    s === 'arrived at destination hub' ||
+    s === 'reached_destination' ||
+    s === 'reached destination' ||
+    s === 'received at reverse hub' ||
+    s === 'received at hub' ||
+    s.includes('received at hub') ||
+    s.includes('received at reverse hub') ||
+    s.includes('received at fwd hub') ||
+    s.includes('recd at fwd hub') ||
+    s.includes('recd at rev hub') ||
+    n.includes('received at hub') ||
+    n.includes('recd at fwd hub')
+  ) {
     return 70;
   }
 
-  // In Transit / Vehicle Departed (Rank 60)
+  // In Transit / Vehicle Departed / Linehaul (Rank 60)
   if (
     s === 'vehicle departed' ||
     s === 'vehicle departed from client location' ||
@@ -175,6 +190,8 @@ export function getStatusRank(status: string | null | undefined, note?: string |
     s === 'dispatched' ||
     s === 'bag added to trip' ||
     s === 'bag received at facility' ||
+    s.includes('linehaul') ||
+    n.includes('linehaul') ||
     n.includes('vehicle departed') ||
     n.includes('left origin') ||
     n.includes('bag added to trip') ||
@@ -193,8 +210,16 @@ export function getStatusRank(status: string | null | undefined, note?: string |
     return 40;
   }
 
-  // Shipment Bagged (Rank 30)
-  if (s === 'shipment bagged') {
+  // Shipment Bagged / Item Added to Bag (Rank 30 — strictly above Out For Pickup at 15 and Picked Up at 20)
+  if (
+    s === 'shipment bagged' ||
+    s === 'item added to bag' ||
+    s === 'added to bag' ||
+    s === 'bagged' ||
+    s.includes('added to bag') ||
+    n.includes('added to bag') ||
+    n.includes('added to manifest bag')
+  ) {
     return 30;
   }
 

@@ -30,7 +30,7 @@ import {
 import { pushService } from '../push-service';
 import { revalidatePath } from 'next/cache';
 import { isDelhiveryService } from '@/lib/courier/aggregation';
-import { isCancelledOrReturnedStatus } from '@/lib/courier/normalization';
+import { isCancelledOrReturnedStatus, isCancelledStatus } from '@/lib/courier/normalization';
 import { DYNAMIC_EDD_KEYS, extractFirstValidCalendarDate } from '@/lib/courier/date-extraction';
 import {
   SHADOWFAX_DIRECT_SLUGS,
@@ -56,12 +56,18 @@ import {
   BulkUploadCreatedItem,
   BulkUploadErrorItem,
 } from '@/lib/bulk-shipments';
+import {
+  MAX_BULK_EDIT_TRACKING_ROWS,
+  BulkEditTrackingUpdatedItem,
+  BulkEditTrackingErrorItem,
+} from '@/lib/bulk-tracking-edit';
 
 function safeRevalidateShipments(shipmentId?: string) {
   try {
     revalidatePath('/admin/dashboard/shipments');
     revalidatePath('/admin/dashboard');
     revalidatePath('/admin/dashboard/reports');
+    revalidatePath('/admin/dashboard/alerts');
     revalidatePath('/track');
     if (shipmentId) {
       revalidatePath(`/admin/dashboard/shipments/${shipmentId}`);
@@ -1287,6 +1293,536 @@ router.post('/shipments/bulk', async (req, res) => {
     return res.status(500).json({
       success: false,
       message: err?.message || 'Bulk upload failed',
+    });
+  }
+});
+
+router.post('/shipments/bulk-update-tracking', async (req, res) => {
+  try {
+    const rawRows = req.body?.rows;
+    if (!Array.isArray(rawRows) || rawRows.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'rows must be a non-empty array of tracking updates',
+      });
+    }
+
+    if (rawRows.length > MAX_BULK_EDIT_TRACKING_ROWS) {
+      return res.status(400).json({
+        success: false,
+        message: `Maximum ${MAX_BULK_EDIT_TRACKING_ROWS} rows allowed per bulk tracking update`,
+      });
+    }
+
+    const dryRun = Boolean(req.body?.dryRun);
+    const autoSync =
+      req.body?.autoSync !== undefined ? Boolean(req.body.autoSync) : !dryRun;
+
+    const normalizedInputs = rawRows.map((raw: any, idx: number) => {
+      const obj = raw && typeof raw === 'object' ? raw : {};
+      const rowIndex =
+        typeof obj.rowIndex === 'number' && Number.isFinite(obj.rowIndex)
+          ? obj.rowIndex
+          : idx + 1;
+      const trackingId =
+        obj.tracking_id !== undefined && obj.tracking_id !== null
+          ? String(obj.tracking_id).trim().toUpperCase()
+          : '';
+      const id =
+        obj.id !== undefined && obj.id !== null ? String(obj.id).trim() : '';
+      const newOfficialId =
+        obj.new_official_tracking_id !== undefined && obj.new_official_tracking_id !== null
+          ? String(obj.new_official_tracking_id).trim()
+          : '';
+      return { rowIndex, trackingId, id, newOfficialId };
+    });
+
+    const trackingIdCandidates = Array.from(
+      new Set(
+        normalizedInputs.flatMap((r) =>
+          r.trackingId ? [r.trackingId, r.trackingId.toLowerCase()] : []
+        )
+      )
+    );
+    const uuidCandidates = Array.from(
+      new Set(normalizedInputs.map((r) => r.id).filter((id) => UUID_REGEX.test(id)))
+    );
+
+    const shipmentOrFilters: Prisma.ShipmentWhereInput[] = [];
+    if (trackingIdCandidates.length > 0) {
+      shipmentOrFilters.push({ tracking_id: { in: trackingIdCandidates } });
+    }
+    if (uuidCandidates.length > 0) {
+      shipmentOrFilters.push({ id: { in: uuidCandidates } });
+    }
+
+    const targetShipments =
+      shipmentOrFilters.length > 0
+        ? await prisma.shipment.findMany({
+            where: { OR: shipmentOrFilters },
+            select: {
+              id: true,
+              tracking_id: true,
+              official_tracking_id: true,
+              service: true,
+              current_status: true,
+              profit_decision: true,
+              paid_amount: true,
+              received_amount: true,
+              miscellaneous_charges: true,
+              version: true,
+            },
+          })
+        : [];
+
+    const byTrackingIdUpper = new Map<string, (typeof targetShipments)[number]>();
+    const byId = new Map<string, (typeof targetShipments)[number]>();
+    for (const s of targetShipments) {
+      if (s.tracking_id) {
+        byTrackingIdUpper.set(s.tracking_id.trim().toUpperCase(), s);
+      }
+      byId.set(s.id, s);
+    }
+
+    const candidateNewOfficialIds = Array.from(
+      new Set(
+        normalizedInputs.flatMap((r) =>
+          r.newOfficialId
+            ? [r.newOfficialId, r.newOfficialId.toUpperCase(), r.newOfficialId.toLowerCase()]
+            : []
+        )
+      )
+    );
+
+    const existingOfficialOwners =
+      candidateNewOfficialIds.length > 0
+        ? await prisma.shipment.findMany({
+            where: { official_tracking_id: { in: candidateNewOfficialIds } },
+            select: {
+              id: true,
+              tracking_id: true,
+              official_tracking_id: true,
+            },
+          })
+        : [];
+
+    const ownerByOfficialLower = new Map<
+      string,
+      { id: string; tracking_id: string; official_tracking_id: string | null }
+    >();
+    for (const owner of existingOfficialOwners) {
+      const key = (owner.official_tracking_id || '').trim().toLowerCase();
+      if (key) {
+        ownerByOfficialLower.set(key, owner);
+      }
+    }
+
+    const updated: BulkEditTrackingUpdatedItem[] = [];
+    const errors: BulkEditTrackingErrorItem[] = [];
+    const seenNewOfficialLower = new Map<string, number>();
+    const seenTargetIds = new Set<string>();
+
+    interface ValidatedUpdateRow {
+      rowIndex: number;
+      shipment: (typeof targetShipments)[number];
+      oldOfficialId: string | null;
+      newOfficialId: string;
+    }
+    const rowsToUpdate: ValidatedUpdateRow[] = [];
+    let unchangedCount = 0;
+
+    for (const row of normalizedInputs) {
+      if (!row.trackingId && !row.id) {
+        errors.push({
+          rowIndex: row.rowIndex,
+          tracking_id: row.trackingId || undefined,
+          id: row.id || undefined,
+          new_official_tracking_id: row.newOfficialId || undefined,
+          error: 'Either tracking_id (KSR...) or id is required',
+        });
+        continue;
+      }
+
+      let target = row.trackingId ? byTrackingIdUpper.get(row.trackingId) : undefined;
+      if (!target && row.id) {
+        target = byId.get(row.id);
+      }
+
+      if (!target) {
+        errors.push({
+          rowIndex: row.rowIndex,
+          tracking_id: row.trackingId || undefined,
+          id: row.id || undefined,
+          new_official_tracking_id: row.newOfficialId || undefined,
+          error: `Shipment not found for ${row.trackingId || row.id}`,
+        });
+        continue;
+      }
+
+      if (seenTargetIds.has(target.id)) {
+        errors.push({
+          rowIndex: row.rowIndex,
+          tracking_id: target.tracking_id,
+          id: target.id,
+          old_official_tracking_id: target.official_tracking_id,
+          new_official_tracking_id: row.newOfficialId || undefined,
+          error: `Duplicate row for shipment ${target.tracking_id} in this batch`,
+        });
+        continue;
+      }
+      seenTargetIds.add(target.id);
+
+      if (!row.newOfficialId) {
+        errors.push({
+          rowIndex: row.rowIndex,
+          tracking_id: target.tracking_id,
+          id: target.id,
+          old_official_tracking_id: target.official_tracking_id,
+          error: 'New official tracking ID cannot be empty',
+        });
+        continue;
+      }
+
+      if (row.newOfficialId.length > 100) {
+        errors.push({
+          rowIndex: row.rowIndex,
+          tracking_id: target.tracking_id,
+          id: target.id,
+          old_official_tracking_id: target.official_tracking_id,
+          new_official_tracking_id: row.newOfficialId,
+          error: 'New official tracking ID exceeds 100 characters',
+        });
+        continue;
+      }
+
+      const currentOfficial = (target.official_tracking_id || '').trim();
+      const newLower = row.newOfficialId.toLowerCase();
+
+      const priorRowIndex = seenNewOfficialLower.get(newLower);
+      if (priorRowIndex !== undefined) {
+        errors.push({
+          rowIndex: row.rowIndex,
+          tracking_id: target.tracking_id,
+          id: target.id,
+          old_official_tracking_id: target.official_tracking_id,
+          new_official_tracking_id: row.newOfficialId,
+          error: `Duplicate new official tracking ID within batch (already used on row ${priorRowIndex})`,
+        });
+        continue;
+      }
+      seenNewOfficialLower.set(newLower, row.rowIndex);
+
+      if (currentOfficial === row.newOfficialId) {
+        unchangedCount++;
+        updated.push({
+          rowIndex: row.rowIndex,
+          id: target.id,
+          tracking_id: target.tracking_id,
+          service: target.service,
+          old_official_tracking_id: target.official_tracking_id,
+          new_official_tracking_id: row.newOfficialId,
+          status: 'unchanged',
+        });
+        continue;
+      }
+
+      const existingOwner = ownerByOfficialLower.get(newLower);
+      if (existingOwner && existingOwner.id !== target.id) {
+        errors.push({
+          rowIndex: row.rowIndex,
+          tracking_id: target.tracking_id,
+          id: target.id,
+          old_official_tracking_id: target.official_tracking_id,
+          new_official_tracking_id: row.newOfficialId,
+          error: `Official tracking ID is already assigned to shipment ${existingOwner.tracking_id}`,
+        });
+        continue;
+      }
+
+      rowsToUpdate.push({
+        rowIndex: row.rowIndex,
+        shipment: target,
+        oldOfficialId: target.official_tracking_id,
+        newOfficialId: row.newOfficialId,
+      });
+    }
+
+    if (dryRun) {
+      for (const item of rowsToUpdate) {
+        updated.push({
+          rowIndex: item.rowIndex,
+          id: item.shipment.id,
+          tracking_id: item.shipment.tracking_id,
+          service: item.shipment.service,
+          old_official_tracking_id: item.oldOfficialId,
+          new_official_tracking_id: item.newOfficialId,
+          status: 'would_update',
+        });
+      }
+
+      updated.sort((a, b) => a.rowIndex - b.rowIndex);
+      errors.sort((a, b) => a.rowIndex - b.rowIndex);
+
+      return res.json({
+        success: true,
+        data: {
+          dryRun: true,
+          total: rawRows.length,
+          updatedCount: 0,
+          skippedCount: errors.length,
+          unchangedCount,
+          syncedCount: 0,
+          syncFailedCount: 0,
+          updated,
+          errors,
+        },
+      });
+    }
+
+    const adminUserId = (req as any).user?.id || null;
+    let updatedCount = 0;
+    let syncedCount = 0;
+    let syncFailedCount = 0;
+    const syncQueue: Array<{ resultIdx: number; shipmentId: string }> = [];
+
+    for (const item of rowsToUpdate) {
+      try {
+        const wasCancelled = isCancelledStatus(item.shipment.current_status);
+        const restoredNormalProfit =
+          wasCancelled && item.shipment.profit_decision === 'zero'
+            ? Math.round(
+                ((Number(item.shipment.received_amount) || 0) -
+                  (Number(item.shipment.paid_amount) || 0) -
+                  (Number((item.shipment as any).miscellaneous_charges) || 0)) *
+                  100
+              ) / 100
+            : undefined;
+
+        const updatedRow = await prisma.$transaction(async (tx) => {
+          if (wasCancelled) {
+            // Clear stale carrier-generated Cancelled history rows from the replaced AWB
+            await tx.shipmentStatusHistory.deleteMany({
+              where: {
+                shipment_id: item.shipment.id,
+                updated_by: null,
+                OR: [
+                  { status: { contains: 'cancel', mode: 'insensitive' } },
+                  { status: { contains: 'canceled', mode: 'insensitive' } },
+                ],
+              },
+            });
+
+            await tx.shipmentStatusHistory.create({
+              data: {
+                shipment_id: item.shipment.id,
+                status: 'Shipment Created',
+                occurred_at: new Date(),
+                updated_by: adminUserId,
+                note: `Official tracking updated (${item.oldOfficialId || 'none'} -> ${item.newOfficialId})`,
+              },
+            });
+          }
+
+          return tx.shipment.update({
+            where: { id: item.shipment.id },
+            data: {
+              official_tracking_id: item.newOfficialId,
+              version: { increment: 1 },
+              ...(wasCancelled
+                ? {
+                    current_status: 'Shipment Created',
+                    profit_decision: null,
+                    delivered_at: null,
+                    ...(restoredNormalProfit !== undefined ? { profit: restoredNormalProfit } : {}),
+                  }
+                : {}),
+            },
+            select: {
+              id: true,
+              tracking_id: true,
+              official_tracking_id: true,
+              service: true,
+            },
+          });
+        });
+
+        // Replay any queued PendingWebhookEvent rows matching the new official_tracking_id
+        try {
+          const pendingEvents = await prisma.pendingWebhookEvent.findMany({
+            where: {
+              official_tracking_id: { equals: item.newOfficialId, mode: 'insensitive' },
+            },
+            orderBy: { created_at: 'asc' },
+          });
+
+          if (pendingEvents.length > 0) {
+            const { extractWebhookFieldsFromPending, processWebhookEventCore } = await import('./webhooks');
+            for (const pending of pendingEvents) {
+              try {
+                const payload = pending.payload as any;
+                const {
+                  eventStatus,
+                  eventLocation,
+                  eventTimeStr,
+                  eventCustomerUpdate,
+                  estimatedDeliveryStr,
+                } = extractWebhookFieldsFromPending(pending.provider, payload);
+
+                if (eventStatus) {
+                  const replayRes = await processWebhookEventCore(
+                    item.newOfficialId,
+                    pending.provider,
+                    eventStatus,
+                    eventLocation,
+                    eventTimeStr,
+                    eventCustomerUpdate,
+                    estimatedDeliveryStr,
+                    payload
+                  );
+
+                  if (replayRes.status >= 200 && replayRes.status < 300) {
+                    await prisma.pendingWebhookEvent.delete({ where: { id: pending.id } });
+                  }
+                }
+              } catch (pendingErr) {
+                console.warn(
+                  `[Bulk Update Tracking] Pending webhook replay error for ${updatedRow.tracking_id}:`,
+                  pendingErr
+                );
+              }
+            }
+          }
+        } catch (pendingFetchErr) {
+          console.warn(
+            `[Bulk Update Tracking] Failed pending webhook lookup for ${item.newOfficialId}:`,
+            pendingFetchErr
+          );
+        }
+
+        const mode = getTrackingMode(updatedRow.service);
+        const isDirectSyncEligible =
+          autoSync && (mode === 'shadowfax_direct' || mode === 'delhivery_direct');
+
+        const resultEntry: BulkEditTrackingUpdatedItem = {
+          rowIndex: item.rowIndex,
+          id: updatedRow.id,
+          tracking_id: updatedRow.tracking_id,
+          service: updatedRow.service,
+          old_official_tracking_id: item.oldOfficialId,
+          new_official_tracking_id: item.newOfficialId,
+          status: 'updated',
+          sync_status: isDirectSyncEligible ? undefined : 'skipped',
+          sync_message: !autoSync
+            ? 'Auto-sync disabled'
+            : mode === 'trackingmore'
+              ? 'Excluded (TrackingMore credit protection)'
+              : !isDirectSyncEligible
+                ? 'Manual tracking mode'
+                : undefined,
+        };
+
+        const resultIdx = updated.push(resultEntry) - 1;
+        updatedCount++;
+
+        if (isDirectSyncEligible) {
+          syncQueue.push({ resultIdx, shipmentId: updatedRow.id });
+        }
+      } catch (err: any) {
+        const isUniqueErr =
+          err?.code === 'P2002' &&
+          Array.isArray(err?.meta?.target) &&
+          err.meta.target.includes('official_tracking_id');
+        errors.push({
+          rowIndex: item.rowIndex,
+          tracking_id: item.shipment.tracking_id,
+          id: item.shipment.id,
+          old_official_tracking_id: item.oldOfficialId,
+          new_official_tracking_id: item.newOfficialId,
+          error: isUniqueErr
+            ? 'Official tracking number must be unique (collision during update)'
+            : err?.message || 'Failed to update official tracking ID',
+        });
+      }
+    }
+
+    // Bounded concurrent direct-carrier sync (strictly shadowfax_direct / delhivery_direct only)
+    if (syncQueue.length > 0) {
+      const hasShadowfaxToken = Boolean((process.env.SHADOWFAX_API_TOKEN || '').trim());
+      const syncConcurrency = 4;
+      let cursor = 0;
+
+      const workers = Array.from(
+        { length: Math.min(syncConcurrency, syncQueue.length) },
+        async () => {
+          while (true) {
+            const idx = cursor++;
+            if (idx >= syncQueue.length) return;
+            const job = syncQueue[idx];
+            const entry = updated[job.resultIdx];
+            const mode = getTrackingMode(entry.service);
+
+            if (mode === 'shadowfax_direct' && !hasShadowfaxToken) {
+              entry.sync_status = 'skipped';
+              entry.sync_message = 'SHADOWFAX_API_TOKEN not configured';
+              continue;
+            }
+
+            try {
+              const syncRes = await syncTracking(job.shipmentId);
+              entry.sync_status = 'synced';
+              entry.new_events = syncRes.new_events;
+              entry.sync_message =
+                syncRes.new_events > 0
+                  ? `Synced (${syncRes.new_events} new events)`
+                  : `Synced (${syncRes.current_status})`;
+              syncedCount++;
+            } catch (syncErr: any) {
+              entry.sync_status = 'failed';
+              entry.sync_message = syncErr?.message || 'Carrier sync failed';
+              syncFailedCount++;
+              console.warn(
+                `[Bulk Update Tracking] Non-blocking sync failure for ${entry.tracking_id}:`,
+                entry.sync_message
+              );
+            }
+          }
+        }
+      );
+
+      await Promise.all(workers);
+    }
+
+    if (updatedCount > 0) {
+      safeRevalidateShipments();
+      for (const entry of updated) {
+        if (entry.status === 'updated') {
+          safeRevalidateShipments(entry.id);
+        }
+      }
+    }
+
+    updated.sort((a, b) => a.rowIndex - b.rowIndex);
+    errors.sort((a, b) => a.rowIndex - b.rowIndex);
+
+    return res.json({
+      success: true,
+      data: {
+        dryRun: false,
+        total: rawRows.length,
+        updatedCount,
+        skippedCount: errors.length,
+        unchangedCount,
+        syncedCount,
+        syncFailedCount,
+        updated,
+        errors,
+      },
+    });
+  } catch (err: any) {
+    console.error('[Bulk Update Tracking Error]:', err);
+    return res.status(500).json({
+      success: false,
+      message: err?.message || 'Bulk tracking update failed',
     });
   }
 });
