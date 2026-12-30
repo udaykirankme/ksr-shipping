@@ -6,17 +6,89 @@ import { isCancelledOrReturnedStatus } from '@/lib/courier/normalization';
 import { bulkTrackShadowfax } from '@/lib/courier/providers/shadowfax';
 import { syncShipmentWithTrackingMore } from '@/server/services/trackingmore-sync';
 
+const CRON_WALL_CLOCK_BUDGET_MS = 45_000; // Leave headroom under maxDuration = 60s
+const BUDGET_RESERVE_MS = 4_000;
+const CARRIER_CONCURRENCY = 5;
+const TRACKINGMORE_CONCURRENCY = 3;
+
+const DELHIVERY_BATCH_LIMIT = 20;
+const SHADOWFAX_BATCH_LIMIT = 50; // Fits within 1 bulk_track API call (max 50 AWBs)
+const SHADOWFAX_SINGLE_FALLBACK_LIMIT = 5;
 const TRACKINGMORE_RECONCILE_MIN_AGE_MS = 60 * 60 * 1000; // 1 hour backup reconcile interval
-const TRACKINGMORE_THROTTLE_MS = 150;
-const TRACKINGMORE_BATCH_LIMIT = 40;
+const TRACKINGMORE_BATCH_LIMIT = 20;
+const PENDING_REPLAY_QUERY_LIMIT = 200;
+const PENDING_REPLAY_BATCH_LIMIT = 25;
+const MAX_REPORTED_ERRORS = 25;
+const CRON_SLOT_MS = 15 * 60 * 1000;
 
 // Next.js config for Vercel Cron
-// Optionally you can set maxDuration if this is a long-running job.
 export const maxDuration = 60; // 1 minute max duration
 export const dynamic = 'force-dynamic';
 
+interface CronSyncError {
+  scope: 'pending_webhook' | 'delhivery_direct' | 'shadowfax_direct' | 'trackingmore';
+  shipmentId?: string;
+  trackingId?: string;
+  officialTrackingId?: string | null;
+  error: string;
+}
+
+interface ModeStats {
+  eligible: number;
+  processed: number;
+  succeeded: number;
+  failed: number;
+  remaining: number;
+}
+
+/**
+ * Selects a bounded rotating slice across runs so partial invocations cover all shipments fairly.
+ */
+function selectRotatingBatch<T>(items: T[], limit: number, slot: number): T[] {
+  if (limit <= 0 || items.length === 0) return [];
+  if (items.length <= limit) return items;
+  const startIndex = (slot * limit) % items.length;
+  const selected: T[] = [];
+  for (let i = 0; i < limit; i++) {
+    selected.push(items[(startIndex + i) % items.length]);
+  }
+  return selected;
+}
+
+async function runWithBudgetAndConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  hasBudget: () => boolean,
+  worker: (item: T) => Promise<void>
+): Promise<{ started: number; stoppedForBudget: boolean }> {
+  if (items.length === 0) return { started: 0, stoppedForBudget: false };
+
+  let nextIndex = 0;
+  let started = 0;
+  let stoppedForBudget = false;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      if (!hasBudget()) {
+        stoppedForBudget = true;
+        return;
+      }
+      const idx = nextIndex++;
+      if (idx >= items.length) {
+        return;
+      }
+      started++;
+      await worker(items[idx]);
+    }
+  });
+
+  await Promise.all(workers);
+  return { started, stoppedForBudget };
+}
+
 export async function GET(req: NextRequest) {
-  // Authentication: Vercel sends the CRON_SECRET in the Authorization header
+  // Authentication: Vercel / GitHub Action sends CRON_SECRET in Authorization header
   const authHeader = req.headers.get('authorization');
   const cronSecret = process.env.CRON_SECRET;
 
@@ -35,67 +107,133 @@ export async function GET(req: NextRequest) {
     );
   }
 
+  const startedAt = Date.now();
+  const hasBudget = (reserveMs = BUDGET_RESERVE_MS) =>
+    Date.now() - startedAt < CRON_WALL_CLOCK_BUDGET_MS - reserveMs;
+  const rotationSlot = Math.floor(startedAt / CRON_SLOT_MS);
+
   console.log('[CRON] Starting batch synchronization for active shipments...');
 
   try {
-    // 0. Process Pending Webhook Events (Retry Mechanism)
-    console.log('[CRON] Checking for unprocessed Pending Webhook Events...');
+    const errors: CronSyncError[] = [];
+    const pushError = (err: CronSyncError) => {
+      if (errors.length < MAX_REPORTED_ERRORS) {
+        errors.push(err);
+      }
+    };
+    let budgetExhausted = false;
+
+    // 0. Process Pending Webhook Events (pre-filtered against existing shipments in 1 query)
     const fiveMinutesAgo = new Date(Date.now() - 5 * 60000);
     const pendingEvents = await prisma.pendingWebhookEvent.findMany({
       where: { created_at: { lt: fiveMinutesAgo } },
-      orderBy: { created_at: 'asc' }
+      orderBy: { created_at: 'asc' },
+      take: PENDING_REPLAY_QUERY_LIMIT,
     });
 
+    let pendingMatched = 0;
+    let pendingAttempted = 0;
     let pendingSuccess = 0;
     let pendingFail = 0;
+    let pendingRemaining = 0;
 
-    if (pendingEvents.length > 0) {
-      const { extractWebhookFieldsFromPending, processWebhookEventCore } = await import('@/server/routes/webhooks');
-      for (const pending of pendingEvents) {
-        try {
-          const payload = pending.payload as any;
-          const {
-            eventStatus,
-            eventLocation,
-            eventTimeStr,
-            eventCustomerUpdate,
-            estimatedDeliveryStr,
-          } = extractWebhookFieldsFromPending(pending.provider, payload);
+    if (pendingEvents.length > 0 && hasBudget(10_000)) {
+      const uniquePendingAwbs = Array.from(
+        new Set(pendingEvents.map((p) => p.official_tracking_id.trim()).filter(Boolean))
+      );
 
-          if (eventStatus) {
-            const result = await processWebhookEventCore(
-              pending.official_tracking_id,
-              pending.provider,
+      const existingMatches =
+        uniquePendingAwbs.length > 0
+          ? await prisma.shipment.findMany({
+              where: {
+                OR: uniquePendingAwbs.map((awb) => ({
+                  official_tracking_id: { equals: awb, mode: 'insensitive' as const },
+                })),
+              },
+              select: { official_tracking_id: true },
+            })
+          : [];
+
+      const matchedAwbsLower = new Set(
+        existingMatches
+          .map((s) => s.official_tracking_id?.trim().toLowerCase())
+          .filter((v): v is string => Boolean(v))
+      );
+
+      const matchingPending = pendingEvents.filter((p) =>
+        matchedAwbsLower.has(p.official_tracking_id.trim().toLowerCase())
+      );
+      pendingMatched = matchingPending.length;
+
+      const pendingBatch = matchingPending.slice(0, PENDING_REPLAY_BATCH_LIMIT);
+      if (pendingBatch.length > 0) {
+        const { extractWebhookFieldsFromPending, processWebhookEventCore } = await import('@/server/routes/webhooks');
+        for (const pending of pendingBatch) {
+          if (!hasBudget(10_000)) {
+            budgetExhausted = true;
+            break;
+          }
+          pendingAttempted++;
+          try {
+            const payload = pending.payload as any;
+            const {
               eventStatus,
               eventLocation,
               eventTimeStr,
               eventCustomerUpdate,
               estimatedDeliveryStr,
-              payload
-            );
+            } = extractWebhookFieldsFromPending(pending.provider, payload);
 
-            // Delete if successful or duplicate (HTTP 2xx). Unknown shipment returns 404, so it stays.
-            if (result.status >= 200 && result.status < 300) {
-              await prisma.pendingWebhookEvent.delete({ where: { id: pending.id } });
-              pendingSuccess++;
+            if (eventStatus) {
+              const result = await processWebhookEventCore(
+                pending.official_tracking_id,
+                pending.provider,
+                eventStatus,
+                eventLocation,
+                eventTimeStr,
+                eventCustomerUpdate,
+                estimatedDeliveryStr,
+                payload
+              );
+
+              // Delete if successful or duplicate (HTTP 2xx). Unknown shipment stays for retry.
+              if (result.status >= 200 && result.status < 300) {
+                await prisma.pendingWebhookEvent.delete({ where: { id: pending.id } });
+                pendingSuccess++;
+              } else {
+                pendingFail++;
+                pushError({
+                  scope: 'pending_webhook',
+                  officialTrackingId: pending.official_tracking_id,
+                  error: result.message || `Webhook replay status ${result.status}`,
+                });
+              }
             } else {
               pendingFail++;
+              pushError({
+                scope: 'pending_webhook',
+                officialTrackingId: pending.official_tracking_id,
+                error: 'Missing event status in pending webhook payload',
+              });
             }
-          } else {
+          } catch (e: any) {
+            console.error(`[CRON] Failed to process pending event ${pending.id}:`, e);
             pendingFail++;
+            pushError({
+              scope: 'pending_webhook',
+              officialTrackingId: pending.official_tracking_id,
+              error: e?.message || 'Pending webhook replay failed',
+            });
           }
-        } catch (e) {
-          console.error(`[CRON] Failed to process pending event ${pending.id}:`, e);
-          pendingFail++;
         }
       }
+      pendingRemaining = Math.max(0, pendingMatched - pendingAttempted);
     }
 
-    console.log(`[CRON] Processed ${pendingEvents.length} pending events (${pendingSuccess} succeeded, ${pendingFail} skipped/failed).`);
+    const orphanedPendingCount = Math.max(0, pendingEvents.length - pendingMatched);
 
-    // 1. Find active/non-delivered shipments
-    // Only looking for shipments that have an official tracking ID and service
-    const activeShipments = await prisma.shipment.findMany({
+    // 1. Load active non-delivered shipments and classify strictly by tracking mode
+    const rawActiveShipments = await prisma.shipment.findMany({
       where: {
         is_active: true,
         current_status: { not: 'Delivered' },
@@ -115,113 +253,250 @@ export async function GET(req: NextRequest) {
       },
     });
 
-    console.log(`[CRON] Found ${activeShipments.length} active shipments to synchronize.`);
+    const eligibleShipments = rawActiveShipments.filter(
+      (s) =>
+        s.current_status?.trim().toLowerCase() !== 'delivered' &&
+        !isCancelledOrReturnedStatus(s.current_status)
+    );
 
-    let successCount = 0;
-    let failCount = 0;
-    let trackingMorePolled = 0;
+    const delhiveryEligible: typeof eligibleShipments = [];
+    const shadowfaxEligible: typeof eligibleShipments = [];
+    const trackingMoreAllEligible: typeof eligibleShipments = [];
+
+    for (const shipment of eligibleShipments) {
+      const mode = getTrackingMode(shipment.service);
+      if (mode === 'delhivery_direct') {
+        delhiveryEligible.push(shipment);
+      } else if (mode === 'shadowfax_direct') {
+        shadowfaxEligible.push(shipment);
+      } else if (mode === 'trackingmore') {
+        // Strict credit protection: only shipments explicitly in trackingmore mode enter here
+        trackingMoreAllEligible.push(shipment);
+      }
+    }
+
     const hasTrackingMoreKey = Boolean((process.env.TRACKINGMORE_API_KEY || '').trim());
     const hasShadowfaxToken = Boolean((process.env.SHADOWFAX_API_TOKEN || '').trim());
-    const shadowfaxBatchShipments: typeof activeShipments = [];
 
-    // 2. Process them in controlled batches
-    // (Doing sequentially here to avoid rate-limiting the courier APIs prematurely)
-    for (const shipment of activeShipments) {
-      if (
-        shipment.current_status?.trim().toLowerCase() === 'delivered' ||
-        isCancelledOrReturnedStatus(shipment.current_status)
-      ) {
-        continue;
-      }
+    const nowMs = Date.now();
+    const trackingMoreDue = hasTrackingMoreKey
+      ? trackingMoreAllEligible.filter(
+          (s) => nowMs - s.updated_at.getTime() >= TRACKINGMORE_RECONCILE_MIN_AGE_MS
+        )
+      : [];
 
-      const mode = getTrackingMode(shipment.service);
+    const delhiveryStats: ModeStats = {
+      eligible: delhiveryEligible.length,
+      processed: 0,
+      succeeded: 0,
+      failed: 0,
+      remaining: delhiveryEligible.length,
+    };
+    const shadowfaxStats: ModeStats = {
+      eligible: shadowfaxEligible.length,
+      processed: 0,
+      succeeded: 0,
+      failed: 0,
+      remaining: shadowfaxEligible.length,
+    };
+    const trackingMoreStats: ModeStats = {
+      eligible: trackingMoreDue.length,
+      processed: 0,
+      succeeded: 0,
+      failed: 0,
+      remaining: trackingMoreDue.length,
+    };
 
-      if (mode === 'delhivery_direct') {
-        try {
-          await syncTracking(shipment.id);
-          successCount++;
-        } catch (err: any) {
-          console.error(`[CRON] Failed to sync shipment ${shipment.tracking_id}:`, err.message);
-          failCount++;
-          // 5. Continue processing other shipments if one fails.
-        }
-        continue;
-      }
-
-      if (mode === 'shadowfax_direct') {
-        shadowfaxBatchShipments.push(shipment);
-        continue;
-      }
-
-      if (mode === 'trackingmore') {
-        if (!hasTrackingMoreKey) {
-          continue;
-        }
-        if (trackingMorePolled >= TRACKINGMORE_BATCH_LIMIT) {
-          continue;
-        }
-        const ageMs = Date.now() - shipment.updated_at.getTime();
-        if (ageMs < TRACKINGMORE_RECONCILE_MIN_AGE_MS) {
-          continue;
-        }
-
-        try {
-          if (trackingMorePolled > 0) {
-            await new Promise((resolve) => setTimeout(resolve, TRACKINGMORE_THROTTLE_MS));
+    // 2. Sync Delhivery Direct with bounded concurrency & batch cap
+    const delhiveryBatch = selectRotatingBatch(delhiveryEligible, DELHIVERY_BATCH_LIMIT, rotationSlot);
+    if (delhiveryBatch.length > 0 && hasBudget()) {
+      const res = await runWithBudgetAndConcurrency(
+        delhiveryBatch,
+        CARRIER_CONCURRENCY,
+        () => hasBudget(),
+        async (shipment) => {
+          delhiveryStats.processed++;
+          try {
+            await syncTracking(shipment.id);
+            delhiveryStats.succeeded++;
+          } catch (err: any) {
+            delhiveryStats.failed++;
+            console.error(`[CRON] Failed Delhivery sync for ${shipment.tracking_id}:`, err?.message || err);
+            pushError({
+              scope: 'delhivery_direct',
+              shipmentId: shipment.id,
+              trackingId: shipment.tracking_id,
+              officialTrackingId: shipment.official_tracking_id,
+              error: err?.message || 'Delhivery sync failed',
+            });
           }
-          await syncShipmentWithTrackingMore(shipment.id, { createIfMissing: true });
-          trackingMorePolled++;
-          successCount++;
-        } catch (err: any) {
-          console.error(`[CRON] Failed TrackingMore reconcile for ${shipment.tracking_id}:`, err.message);
-          failCount++;
         }
-      }
+      );
+      if (res.stoppedForBudget) budgetExhausted = true;
     }
+    delhiveryStats.remaining = Math.max(0, delhiveryStats.eligible - delhiveryStats.processed);
 
-    // 3. Daily Shadowfax bulk reconciliation (chunks of 50 AWBs), falling back to single sync if absent
-    if (shadowfaxBatchShipments.length > 0 && hasShadowfaxToken) {
-      let bulkMap = new Map<string, Awaited<ReturnType<typeof bulkTrackShadowfax>> extends Map<string, infer V> ? V : never>();
+    // 3. Sync Shadowfax Direct via capped bulk_track + bounded concurrent DB sync
+    const shadowfaxBatch = hasShadowfaxToken
+      ? selectRotatingBatch(shadowfaxEligible, SHADOWFAX_BATCH_LIMIT, rotationSlot)
+      : [];
+
+    if (shadowfaxBatch.length > 0 && hasBudget(8_000)) {
+      let bulkMap = new Map<
+        string,
+        Awaited<ReturnType<typeof bulkTrackShadowfax>> extends Map<string, infer V> ? V : never
+      >();
+      let bulkTrackSucceeded = false;
+
       try {
         bulkMap = await bulkTrackShadowfax(
-          shadowfaxBatchShipments
-            .map((s) => s.official_tracking_id || '')
-            .filter(Boolean)
+          shadowfaxBatch.map((s) => s.official_tracking_id || '').filter(Boolean)
         );
+        bulkTrackSucceeded = bulkMap.size > 0;
       } catch (err: any) {
-        console.error('[CRON] Shadowfax bulkTrack failed, falling back to single sync:', err?.message || err);
+        console.error('[CRON] Shadowfax bulkTrack failed:', err?.message || err);
+        pushError({
+          scope: 'shadowfax_direct',
+          error: err?.message || 'Shadowfax bulk_track failed',
+        });
       }
 
-      for (const shipment of shadowfaxBatchShipments) {
+      // Only apply prefetched results or a strictly capped single-AWB fallback so failed bulk calls never cascade into 504
+      let singleFallbacksUsed = 0;
+      const shadowfaxTargets = shadowfaxBatch.filter((shipment) => {
         const awbKey = (shipment.official_tracking_id || '').trim().toUpperCase();
-        const prefetched = awbKey ? bulkMap.get(awbKey) : undefined;
-        try {
-          await syncTracking(
-            shipment.id,
-            prefetched ? { prefetchedTrackingData: prefetched } : undefined
-          );
-          successCount++;
-        } catch (err: any) {
-          console.error(`[CRON] Failed Shadowfax sync for ${shipment.tracking_id}:`, err?.message || err);
-          failCount++;
+        if (awbKey && bulkMap.has(awbKey)) return true;
+        if (!bulkTrackSucceeded && singleFallbacksUsed < SHADOWFAX_SINGLE_FALLBACK_LIMIT) {
+          singleFallbacksUsed++;
+          return true;
         }
-      }
-    }
+        return false;
+      });
 
-    const success = failCount === 0;
+      if (shadowfaxTargets.length > 0 && hasBudget()) {
+        const res = await runWithBudgetAndConcurrency(
+          shadowfaxTargets,
+          CARRIER_CONCURRENCY,
+          () => hasBudget(),
+          async (shipment) => {
+            const awbKey = (shipment.official_tracking_id || '').trim().toUpperCase();
+            const prefetched = awbKey ? bulkMap.get(awbKey) : undefined;
+            shadowfaxStats.processed++;
+            try {
+              await syncTracking(
+                shipment.id,
+                prefetched ? { prefetchedTrackingData: prefetched } : undefined
+              );
+              shadowfaxStats.succeeded++;
+            } catch (err: any) {
+              shadowfaxStats.failed++;
+              console.error(`[CRON] Failed Shadowfax sync for ${shipment.tracking_id}:`, err?.message || err);
+              pushError({
+                scope: 'shadowfax_direct',
+                shipmentId: shipment.id,
+                trackingId: shipment.tracking_id,
+                officialTrackingId: shipment.official_tracking_id,
+                error: err?.message || 'Shadowfax sync failed',
+              });
+            }
+          }
+        );
+        if (res.stoppedForBudget) budgetExhausted = true;
+      }
+    } else if (shadowfaxBatch.length > 0 && !hasBudget(8_000)) {
+      budgetExhausted = true;
+    }
+    shadowfaxStats.remaining = Math.max(0, shadowfaxStats.eligible - shadowfaxStats.processed);
+
+    // 4. Reconcile TrackingMore-backed shipments with bounded concurrency & strict cap
+    const trackingMoreBatch = selectRotatingBatch(
+      trackingMoreDue,
+      TRACKINGMORE_BATCH_LIMIT,
+      rotationSlot
+    );
+    if (trackingMoreBatch.length > 0 && hasBudget(6_000)) {
+      const res = await runWithBudgetAndConcurrency(
+        trackingMoreBatch,
+        TRACKINGMORE_CONCURRENCY,
+        () => hasBudget(),
+        async (shipment) => {
+          trackingMoreStats.processed++;
+          try {
+            await syncShipmentWithTrackingMore(shipment.id, { createIfMissing: true });
+            trackingMoreStats.succeeded++;
+          } catch (err: any) {
+            trackingMoreStats.failed++;
+            console.error(
+              `[CRON] Failed TrackingMore reconcile for ${shipment.tracking_id}:`,
+              err?.message || err
+            );
+            pushError({
+              scope: 'trackingmore',
+              shipmentId: shipment.id,
+              trackingId: shipment.tracking_id,
+              officialTrackingId: shipment.official_tracking_id,
+              error: err?.message || 'TrackingMore sync failed',
+            });
+          }
+        }
+      );
+      if (res.stoppedForBudget) budgetExhausted = true;
+    } else if (trackingMoreBatch.length > 0 && !hasBudget(6_000)) {
+      budgetExhausted = true;
+    }
+    trackingMoreStats.remaining = Math.max(0, trackingMoreStats.eligible - trackingMoreStats.processed);
+
+    const processed =
+      delhiveryStats.processed + shadowfaxStats.processed + trackingMoreStats.processed;
+    const successful =
+      delhiveryStats.succeeded + shadowfaxStats.succeeded + trackingMoreStats.succeeded;
+    const failed = delhiveryStats.failed + shadowfaxStats.failed + trackingMoreStats.failed;
+    const remaining =
+      delhiveryStats.remaining + shadowfaxStats.remaining + trackingMoreStats.remaining;
+
+    const totalEligible = delhiveryStats.eligible + shadowfaxStats.eligible + trackingMoreStats.eligible;
+    const durationMs = Date.now() - startedAt;
 
     return NextResponse.json(
       {
-        success,
-        total: activeShipments.length,
-        successful: successCount,
-        failed: failCount,
-        pendingProcessed: pendingEvents.length,
-        pendingSuccess: pendingSuccess
+        success: failed === 0 && pendingFail === 0,
+        partial: remaining > 0 || pendingRemaining > 0 || budgetExhausted,
+        stoppedReason: budgetExhausted
+          ? 'wall_clock_budget'
+          : remaining > 0 || pendingRemaining > 0
+            ? 'batch_cap'
+            : null,
+        durationMs,
+        total: totalEligible,
+        activeShipments: eligibleShipments.length,
+        processed,
+        successful,
+        failed,
+        remaining,
+        errors,
+        pending: {
+          queued: pendingEvents.length,
+          matched: pendingMatched,
+          processed: pendingAttempted,
+          succeeded: pendingSuccess,
+          failed: pendingFail,
+          remaining: pendingRemaining,
+          skippedOrphaned: orphanedPendingCount,
+        },
+        byMode: {
+          delhivery_direct: delhiveryStats,
+          shadowfax_direct: shadowfaxStats,
+          trackingmore: {
+            ...trackingMoreStats,
+            totalActive: trackingMoreAllEligible.length,
+            skippedRecentOrDisabled: Math.max(0, trackingMoreAllEligible.length - trackingMoreDue.length),
+          },
+        },
+        pendingProcessed: pendingAttempted,
+        pendingSuccess,
       },
       { status: 200 }
     );
-
   } catch (err: any) {
     console.error('[CRON] Critical error during batch synchronization:', err);
     return NextResponse.json(

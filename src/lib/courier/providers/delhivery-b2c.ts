@@ -1,6 +1,8 @@
 import { CourierProvider, TrackingResponse, TrackingEvent, KSRTrackingStatus } from '../types';
 import { normalizeDelhiveryStatus } from '../normalization';
 
+const REQUEST_TIMEOUT_MS = 10_000;
+
 export class DelhiveryB2CProvider implements CourierProvider {
   async trackShipment(awb: string): Promise<TrackingResponse> {
     const rawApiKey = process.env.DELHIVERY_B2C_API_KEY;
@@ -28,10 +30,11 @@ export class DelhiveryB2CProvider implements CourierProvider {
           'Content-Type': 'application/json',
           'Accept': 'application/json'
         },
-        cache: 'no-store'
+        cache: 'no-store',
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
     } catch (err: any) {
-      throw new Error(`Delhivery B2C network request failed: ${err.message}`);
+      throw new Error(`Delhivery B2C network request failed: ${err?.message || 'Unknown error'}`);
     }
 
     let data: any;

@@ -5,6 +5,7 @@ import { DYNAMIC_EDD_KEYS, STATIC_SLA_KEYS, extractFirstValidCalendarDate } from
 
 // Module-level cache for the JWT, kept only in server memory.
 let cachedJwt: string | null = null;
+const REQUEST_TIMEOUT_MS = 10_000;
 
 export class DelhiveryB2BProvider implements CourierProvider {
   
@@ -33,10 +34,11 @@ export class DelhiveryB2BProvider implements CourierProvider {
           'Accept': 'application/json'
         },
         body: JSON.stringify({ username, password }),
-        cache: 'no-store'
+        cache: 'no-store',
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
     } catch (err: any) {
-      throw new Error(`Delhivery B2B Login network request failed: ${err.message}`);
+      throw new Error(`Delhivery B2B Login network request failed: ${err?.message || 'Unknown error'}`);
     }
 
     let data: any;
@@ -83,10 +85,11 @@ export class DelhiveryB2BProvider implements CourierProvider {
           'Authorization': `Bearer ${jwt}`,
           'Accept': 'application/json'
         },
-        cache: 'no-store'
+        cache: 'no-store',
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
     } catch (err: any) {
-      throw new Error(`Delhivery B2B network request failed: ${err.message}`);
+      throw new Error(`Delhivery B2B network request failed: ${err?.message || 'Unknown error'}`);
     }
 
     if (response.status === 401) {

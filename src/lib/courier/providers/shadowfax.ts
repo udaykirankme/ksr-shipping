@@ -3,6 +3,7 @@ import { normalizeShadowfaxStatus } from '../normalization';
 
 const DEFAULT_SHADOWFAX_API_URL = 'https://dale.shadowfax.in/api';
 const REQUEST_TIMEOUT_MS = 10_000;
+const BULK_REQUEST_TIMEOUT_MS = 12_000;
 const BULK_TRACK_CHUNK_SIZE = 50;
 
 export interface ShadowfaxTrackingCheckpoint {
@@ -248,7 +249,7 @@ export async function bulkTrackShadowfax(
         },
         body: JSON.stringify({ awb_numbers: chunk }),
         cache: 'no-store',
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(BULK_REQUEST_TIMEOUT_MS),
       });
     } catch (err: any) {
       console.error('[Shadowfax Bulk Track Network Error]:', err?.message || err);
