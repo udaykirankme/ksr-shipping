@@ -20,6 +20,7 @@ export interface ShadowfaxOrderTrackingItem {
   client_order_id?: string | null;
   status?: string | null;
   status_display?: string | null;
+  order_details?: ShadowfaxOrderTrackingItem | null;
   tracking_details?: ShadowfaxTrackingCheckpoint[] | null;
 }
 
@@ -273,10 +274,12 @@ export async function bulkTrackShadowfax(
       continue;
     }
 
-    for (const item of json.data) {
-      const awbKey = (item?.awb_number || '').trim().toUpperCase();
+    for (const rawItem of json.data) {
+      const orderDetails = rawItem?.order_details ?? rawItem;
+      const awbKey = (rawItem?.awb_number || orderDetails?.awb_number || '').trim().toUpperCase();
       if (!awbKey) continue;
-      const tracking = normalizeShadowfaxTrackingResponse(item, item.tracking_details);
+      const trackingDetails = rawItem?.tracking_details ?? orderDetails?.tracking_details;
+      const tracking = normalizeShadowfaxTrackingResponse(orderDetails, trackingDetails);
       results.set(awbKey, tracking);
     }
   }

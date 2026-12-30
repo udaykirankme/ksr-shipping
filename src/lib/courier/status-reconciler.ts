@@ -42,6 +42,10 @@ function compareEventsChronological(
   return getTimeMs(a.created_at) - getTimeMs(b.created_at);
 }
 
+function isCreationOrSwapPlaceholder(event: ReconcilableHistoryEvent): boolean {
+  return Boolean(event.updated_by) && getStatusRank(event.status, event.note) <= 10;
+}
+
 function selectTargetFromPool(
   pool: readonly ReconcilableHistoryEvent[]
 ): {
@@ -50,6 +54,7 @@ function selectTargetFromPool(
 } {
   let highestAchievedEvent: ReconcilableHistoryEvent | null = null;
   let chronologicallyLatestEvent: ReconcilableHistoryEvent | null = null;
+  let chronologicallyLatestRealEvent: ReconcilableHistoryEvent | null = null;
 
   for (const event of pool) {
     if (!event) continue;
@@ -59,6 +64,14 @@ function selectTargetFromPool(
       compareEventsChronological(event, chronologicallyLatestEvent) >= 0
     ) {
       chronologicallyLatestEvent = event;
+    }
+
+    if (
+      !isCreationOrSwapPlaceholder(event) &&
+      (!chronologicallyLatestRealEvent ||
+        compareEventsChronological(event, chronologicallyLatestRealEvent) >= 0)
+    ) {
+      chronologicallyLatestRealEvent = event;
     }
 
     if (!highestAchievedEvent) {
@@ -84,7 +97,10 @@ function selectTargetFromPool(
     }
   }
 
-  return { highestAchievedEvent, chronologicallyLatestEvent };
+  return {
+    highestAchievedEvent,
+    chronologicallyLatestEvent: chronologicallyLatestRealEvent ?? chronologicallyLatestEvent,
+  };
 }
 
 /**

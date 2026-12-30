@@ -45,6 +45,8 @@ import {
   syncShipmentWithTrackingMore,
 } from '@/server/services/trackingmore-sync';
 import { syncTracking } from '@/lib/courier/sync';
+import { bulkTrackShadowfax } from '@/lib/courier/providers/shadowfax';
+import { TrackingResponse } from '@/lib/courier/types';
 import {
   TRACKING_ALERT_SETTING_KEYS,
   evaluateTrackingAlert,
@@ -1364,6 +1366,7 @@ router.post('/shipments/bulk-update-tracking', async (req, res) => {
               id: true,
               tracking_id: true,
               official_tracking_id: true,
+              booked_date: true,
               service: true,
               current_status: true,
               profit_decision: true,
@@ -1612,7 +1615,7 @@ router.post('/shipments/bulk-update-tracking', async (req, res) => {
             data: {
               shipment_id: item.shipment.id,
               status: 'Shipment Created',
-              occurred_at: new Date(),
+              occurred_at: item.shipment.booked_date || new Date(),
               updated_by: adminUserId,
               note: `Official tracking updated (${item.oldOfficialId || 'none'} -> ${item.newOfficialId})`,
             },
@@ -1739,6 +1742,27 @@ router.post('/shipments/bulk-update-tracking', async (req, res) => {
     // Bounded concurrent direct-carrier sync (strictly shadowfax_direct / delhivery_direct only)
     if (syncQueue.length > 0) {
       const hasShadowfaxToken = Boolean((process.env.SHADOWFAX_API_TOKEN || '').trim());
+      let shadowfaxBulkMap = new Map<string, TrackingResponse>();
+
+      if (hasShadowfaxToken) {
+        const sfxAwbs = syncQueue
+          .map((job) => updated[job.resultIdx])
+          .filter((entry) => getTrackingMode(entry.service) === 'shadowfax_direct')
+          .map((entry) => entry.new_official_tracking_id.trim())
+          .filter(Boolean);
+
+        if (sfxAwbs.length > 0) {
+          try {
+            shadowfaxBulkMap = await bulkTrackShadowfax(sfxAwbs);
+          } catch (bulkErr: any) {
+            console.warn(
+              '[Bulk Update Tracking] Shadowfax bulk pre-fetch failed, falling back to single track:',
+              bulkErr?.message || bulkErr
+            );
+          }
+        }
+      }
+
       const syncConcurrency = 4;
       let cursor = 0;
 
@@ -1759,7 +1783,14 @@ router.post('/shipments/bulk-update-tracking', async (req, res) => {
             }
 
             try {
-              const syncRes = await syncTracking(job.shipmentId);
+              const prefetched =
+                mode === 'shadowfax_direct'
+                  ? shadowfaxBulkMap.get(entry.new_official_tracking_id.trim().toUpperCase())
+                  : undefined;
+              const syncRes = await syncTracking(
+                job.shipmentId,
+                prefetched ? { prefetchedTrackingData: prefetched } : undefined
+              );
               entry.sync_status = 'synced';
               entry.new_events = syncRes.new_events;
               entry.sync_message =
@@ -2215,7 +2246,7 @@ router.put('/shipments/:id', async (req, res) => {
           data: {
             shipment_id: req.params.id,
             status: 'Shipment Created',
-            occurred_at: new Date(),
+            occurred_at: current.booked_date || new Date(),
             updated_by: (req as any).user?.id || null,
             note: `Official tracking updated (${prevOfficialTrimmed || 'none'} -> ${nextOfficialTrimmed})`,
           },
@@ -2247,6 +2278,8 @@ router.put('/shipments/:id', async (req, res) => {
       );
       (shipment as any).medium = medium;
     }
+
+    let replayedPending = 0;
 
     if (officialIdChanged && shipment.official_tracking_id) {
       try {
@@ -2284,6 +2317,7 @@ router.put('/shipments/:id', async (req, res) => {
 
                 if (replayRes.status >= 200 && replayRes.status < 300) {
                   await prisma.pendingWebhookEvent.delete({ where: { id: pending.id } });
+                  replayedPending++;
                 }
               }
             } catch (pendingErr) {
@@ -2346,6 +2380,17 @@ router.put('/shipments/:id', async (req, res) => {
             directSyncErr?.message || directSyncErr
           );
         }
+      }
+    }
+
+    if (replayedPending > 0) {
+      const refreshed = await prisma.shipment.findUnique({
+        where: { id: shipment.id },
+        include: { history: { orderBy: [{ occurred_at: 'desc' }, { created_at: 'desc' }] } },
+      });
+      if (refreshed) {
+        safeRevalidateShipments(shipment.id);
+        return res.json({ success: true, data: refreshed });
       }
     }
 

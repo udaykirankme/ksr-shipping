@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { syncTracking } from '@/lib/courier/sync';
 import { getTrackingMode } from '@/lib/courier/registry';
-import { isCancelledOrReturnedStatus } from '@/lib/courier/normalization';
+import { isCancelledOrReturnedStatus, isCancelledStatus } from '@/lib/courier/normalization';
 import { bulkTrackShadowfax } from '@/lib/courier/providers/shadowfax';
 import { syncShipmentWithTrackingMore } from '@/server/services/trackingmore-sync';
 
@@ -14,6 +14,8 @@ const TRACKINGMORE_CONCURRENCY = 3;
 
 const DELHIVERY_BATCH_LIMIT = 20;
 const SHADOWFAX_BATCH_LIMIT = 50; // Fits within 1 bulk_track API call (max 50 AWBs)
+const SHADOWFAX_CANCELLED_CHECK_LIMIT = 100; // Up to 2 bulk_track calls to detect active AWBs on stale Cancelled rows
+const SHADOWFAX_CANCELLED_SYNC_LIMIT = 50; // Cap DB transactions per run to stay well under 60s
 const SHADOWFAX_SINGLE_FALLBACK_LIMIT = 5;
 const TRACKINGMORE_RECONCILE_MIN_AGE_MS = 60 * 60 * 1000; // 1 hour backup reconcile interval
 const TRACKINGMORE_BATCH_LIMIT = 20;
@@ -293,17 +295,33 @@ export async function GET(req: NextRequest) {
 
     const delhiveryEligible: typeof eligibleShipments = [];
     const shadowfaxEligible: typeof eligibleShipments = [];
+    const shadowfaxCancelledCandidates: typeof rawActiveShipments = [];
     const trackingMoreAllEligible: typeof eligibleShipments = [];
 
-    for (const shipment of eligibleShipments) {
-      const mode = getTrackingMode(shipment.service);
+    const thirtyDaysAgoMs = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    for (const s of rawActiveShipments) {
+      if (s.current_status?.trim().toLowerCase() === 'delivered') continue;
+      const mode = getTrackingMode(s.service);
+      if (isCancelledOrReturnedStatus(s.current_status)) {
+        // Only check recent Cancelled shadowfax_direct shipments via free bulk_track API
+        // (never spend TrackingMore credits on Cancelled/Returned shipments).
+        if (
+          mode === 'shadowfax_direct' &&
+          isCancelledStatus(s.current_status) &&
+          s.updated_at.getTime() >= thirtyDaysAgoMs
+        ) {
+          shadowfaxCancelledCandidates.push(s);
+        }
+        continue;
+      }
+
       if (mode === 'delhivery_direct') {
-        delhiveryEligible.push(shipment);
+        delhiveryEligible.push(s);
       } else if (mode === 'shadowfax_direct') {
-        shadowfaxEligible.push(shipment);
+        shadowfaxEligible.push(s);
       } else if (mode === 'trackingmore') {
         // Strict credit protection: only shipments explicitly in trackingmore mode enter here
-        trackingMoreAllEligible.push(shipment);
+        trackingMoreAllEligible.push(s);
       }
     }
 
@@ -453,6 +471,115 @@ export async function GET(req: NextRequest) {
     }
     shadowfaxStats.remaining = Math.max(0, shadowfaxStats.eligible - shadowfaxStats.processed);
 
+    // 3b. Recover Shadowfax shipments stuck in Cancelled whose current AWB is actually active on Shadowfax
+    const shadowfaxCancelledStats = {
+      candidates: shadowfaxCancelledCandidates.length,
+      checked: 0,
+      activeFound: 0,
+      recovered: 0,
+      failed: 0,
+      remaining: shadowfaxCancelledCandidates.length,
+    };
+
+    const cancelledCheckBatch = hasShadowfaxToken
+      ? selectRotatingBatch(
+          shadowfaxCancelledCandidates,
+          SHADOWFAX_CANCELLED_CHECK_LIMIT,
+          rotationSlot
+        )
+      : [];
+
+    if (cancelledCheckBatch.length > 0 && hasBudget(10_000)) {
+      const chunkCount = Math.max(1, Math.ceil(cancelledCheckBatch.length / 50));
+      const perChunkTimeoutMs = Math.min(
+        8_000,
+        Math.max(2_000, Math.floor((getHardRemainingMs() - 4_000) / chunkCount))
+      );
+
+      let cancelledBulkMap = new Map<
+        string,
+        Awaited<ReturnType<typeof bulkTrackShadowfax>> extends Map<string, infer V> ? V : never
+      >();
+
+      try {
+        const bulkCheckCall = bulkTrackShadowfax(
+          cancelledCheckBatch.map((s) => s.official_tracking_id || '').filter(Boolean),
+          { timeoutMs: perChunkTimeoutMs }
+        );
+        const racedCheck = await raceWithHardDeadline(bulkCheckCall, getHardRemainingMs());
+        if (racedCheck.timedOut) {
+          budgetExhausted = true;
+          pushError({
+            scope: 'shadowfax_direct',
+            error: 'Shadowfax cancelled recovery bulk_track reached cron hard deadline',
+          });
+        } else if (racedCheck.value) {
+          cancelledBulkMap = racedCheck.value;
+          shadowfaxCancelledStats.checked = cancelledCheckBatch.length;
+        }
+      } catch (err: any) {
+        console.error('[CRON] Shadowfax cancelled-recovery bulkTrack failed:', err?.message || err);
+        pushError({
+          scope: 'shadowfax_direct',
+          error: err?.message || 'Shadowfax cancelled-recovery bulk_track failed',
+        });
+      }
+
+      const recoveringTargets = cancelledCheckBatch.filter((shipment) => {
+        const awbKey = (shipment.official_tracking_id || '').trim().toUpperCase();
+        const prefetched = awbKey ? cancelledBulkMap.get(awbKey) : undefined;
+        if (!prefetched) return false;
+        const carrierHasCancel =
+          isCancelledStatus(prefetched.current_status) ||
+          prefetched.events.some((e) => isCancelledStatus(e.status));
+        return !carrierHasCancel && prefetched.events.length > 0;
+      });
+
+      shadowfaxCancelledStats.activeFound = recoveringTargets.length;
+      const syncRecoverBatch = recoveringTargets.slice(0, SHADOWFAX_CANCELLED_SYNC_LIMIT);
+
+      if (syncRecoverBatch.length > 0 && hasBudget()) {
+        const res = await runWithBudgetAndConcurrency(
+          syncRecoverBatch,
+          CARRIER_CONCURRENCY,
+          () => hasBudget(),
+          getHardRemainingMs,
+          async (shipment) => {
+            const awbKey = (shipment.official_tracking_id || '').trim().toUpperCase();
+            const prefetched = awbKey ? cancelledBulkMap.get(awbKey) : undefined;
+            try {
+              await syncTracking(
+                shipment.id,
+                prefetched ? { prefetchedTrackingData: prefetched } : undefined
+              );
+              shadowfaxCancelledStats.recovered++;
+            } catch (err: any) {
+              shadowfaxCancelledStats.failed++;
+              console.error(
+                `[CRON] Failed Shadowfax cancelled recovery for ${shipment.tracking_id}:`,
+                err?.message || err
+              );
+              pushError({
+                scope: 'shadowfax_direct',
+                shipmentId: shipment.id,
+                trackingId: shipment.tracking_id,
+                officialTrackingId: shipment.official_tracking_id,
+                error: err?.message || 'Shadowfax cancelled recovery sync failed',
+              });
+            }
+          }
+        );
+        if (res.stoppedForBudget) budgetExhausted = true;
+      }
+
+      shadowfaxCancelledStats.remaining = Math.max(
+        0,
+        recoveringTargets.length - shadowfaxCancelledStats.recovered - shadowfaxCancelledStats.failed
+      );
+    } else if (cancelledCheckBatch.length > 0 && !hasBudget(10_000)) {
+      budgetExhausted = true;
+    }
+
     // 4. Reconcile TrackingMore-backed shipments with bounded concurrency & strict cap
     const trackingMoreBatch = selectRotatingBatch(
       trackingMoreDue,
@@ -493,12 +620,26 @@ export async function GET(req: NextRequest) {
     trackingMoreStats.remaining = Math.max(0, trackingMoreStats.eligible - trackingMoreStats.processed);
 
     const processed =
-      delhiveryStats.processed + shadowfaxStats.processed + trackingMoreStats.processed;
+      delhiveryStats.processed +
+      shadowfaxStats.processed +
+      shadowfaxCancelledStats.recovered +
+      shadowfaxCancelledStats.failed +
+      trackingMoreStats.processed;
     const successful =
-      delhiveryStats.succeeded + shadowfaxStats.succeeded + trackingMoreStats.succeeded;
-    const failed = delhiveryStats.failed + shadowfaxStats.failed + trackingMoreStats.failed;
+      delhiveryStats.succeeded +
+      shadowfaxStats.succeeded +
+      shadowfaxCancelledStats.recovered +
+      trackingMoreStats.succeeded;
+    const failed =
+      delhiveryStats.failed +
+      shadowfaxStats.failed +
+      shadowfaxCancelledStats.failed +
+      trackingMoreStats.failed;
     const remaining =
-      delhiveryStats.remaining + shadowfaxStats.remaining + trackingMoreStats.remaining;
+      delhiveryStats.remaining +
+      shadowfaxStats.remaining +
+      shadowfaxCancelledStats.remaining +
+      trackingMoreStats.remaining;
 
     const totalEligible = delhiveryStats.eligible + shadowfaxStats.eligible + trackingMoreStats.eligible;
     const durationMs = Date.now() - startedAt;
@@ -531,7 +672,10 @@ export async function GET(req: NextRequest) {
         },
         byMode: {
           delhivery_direct: delhiveryStats,
-          shadowfax_direct: shadowfaxStats,
+          shadowfax_direct: {
+            ...shadowfaxStats,
+            cancelledRecovery: shadowfaxCancelledStats,
+          },
           trackingmore: {
             ...trackingMoreStats,
             totalActive: trackingMoreAllEligible.length,
