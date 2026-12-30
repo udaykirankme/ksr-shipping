@@ -222,7 +222,8 @@ export class ShadowfaxProvider implements CourierProvider {
  * Returns a map keyed by uppercased, trimmed AWB number.
  */
 export async function bulkTrackShadowfax(
-  awbs: string[]
+  awbs: string[],
+  options?: { timeoutMs?: number }
 ): Promise<Map<string, TrackingResponse>> {
   const results = new Map<string, TrackingResponse>();
   const uniqueAwbs = Array.from(
@@ -235,6 +236,7 @@ export async function bulkTrackShadowfax(
 
   const { baseUrl, token } = getShadowfaxConfig();
   const url = `${baseUrl}/v4/clients/bulk_track/`;
+  const timeoutMs = Math.max(1_000, Math.min(BULK_REQUEST_TIMEOUT_MS, options?.timeoutMs ?? BULK_REQUEST_TIMEOUT_MS));
 
   for (let i = 0; i < uniqueAwbs.length; i += BULK_TRACK_CHUNK_SIZE) {
     const chunk = uniqueAwbs.slice(i, i + BULK_TRACK_CHUNK_SIZE);
@@ -249,7 +251,7 @@ export async function bulkTrackShadowfax(
         },
         body: JSON.stringify({ awb_numbers: chunk }),
         cache: 'no-store',
-        signal: AbortSignal.timeout(BULK_REQUEST_TIMEOUT_MS),
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (err: any) {
       console.error('[Shadowfax Bulk Track Network Error]:', err?.message || err);

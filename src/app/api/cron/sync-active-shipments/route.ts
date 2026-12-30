@@ -6,7 +6,8 @@ import { isCancelledOrReturnedStatus } from '@/lib/courier/normalization';
 import { bulkTrackShadowfax } from '@/lib/courier/providers/shadowfax';
 import { syncShipmentWithTrackingMore } from '@/server/services/trackingmore-sync';
 
-const CRON_WALL_CLOCK_BUDGET_MS = 45_000; // Leave headroom under maxDuration = 60s
+const CRON_WALL_CLOCK_BUDGET_MS = 38_000; // Stop starting new work well under maxDuration = 60s
+const CRON_HARD_DEADLINE_MS = 48_000; // Hard response deadline guaranteeing no 504 at 60s
 const BUDGET_RESERVE_MS = 4_000;
 const CARRIER_CONCURRENCY = 5;
 const TRACKINGMORE_CONCURRENCY = 3;
@@ -55,10 +56,37 @@ function selectRotatingBatch<T>(items: T[], limit: number, slot: number): T[] {
   return selected;
 }
 
+async function raceWithHardDeadline<T>(
+  work: Promise<T>,
+  remainingHardMs: number
+): Promise<{ timedOut: boolean; value?: T }> {
+  if (remainingHardMs <= 0) {
+    work.catch(() => {});
+    return { timedOut: true };
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<{ timedOut: true }>((resolve) => {
+    timer = setTimeout(() => resolve({ timedOut: true }), remainingHardMs);
+  });
+  try {
+    const outcome = await Promise.race([
+      work.then((value) => ({ timedOut: false as const, value })),
+      timeoutPromise,
+    ]);
+    if (outcome.timedOut) {
+      work.catch(() => {});
+    }
+    return outcome;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function runWithBudgetAndConcurrency<T>(
   items: T[],
   concurrency: number,
   hasBudget: () => boolean,
+  getHardRemainingMs: () => number,
   worker: (item: T) => Promise<void>
 ): Promise<{ started: number; stoppedForBudget: boolean }> {
   if (items.length === 0) return { started: 0, stoppedForBudget: false };
@@ -83,7 +111,10 @@ async function runWithBudgetAndConcurrency<T>(
     }
   });
 
-  await Promise.all(workers);
+  const raced = await raceWithHardDeadline(Promise.all(workers), getHardRemainingMs());
+  if (raced.timedOut) {
+    stoppedForBudget = true;
+  }
   return { started, stoppedForBudget };
 }
 
@@ -110,6 +141,7 @@ export async function GET(req: NextRequest) {
   const startedAt = Date.now();
   const hasBudget = (reserveMs = BUDGET_RESERVE_MS) =>
     Date.now() - startedAt < CRON_WALL_CLOCK_BUDGET_MS - reserveMs;
+  const getHardRemainingMs = () => Math.max(0, startedAt + CRON_HARD_DEADLINE_MS - Date.now());
   const rotationSlot = Math.floor(startedAt / CRON_SLOT_MS);
 
   console.log('[CRON] Starting batch synchronization for active shipments...');
@@ -314,6 +346,7 @@ export async function GET(req: NextRequest) {
         delhiveryBatch,
         CARRIER_CONCURRENCY,
         () => hasBudget(),
+        getHardRemainingMs,
         async (shipment) => {
           delhiveryStats.processed++;
           try {
@@ -349,10 +382,21 @@ export async function GET(req: NextRequest) {
       let bulkTrackSucceeded = false;
 
       try {
-        bulkMap = await bulkTrackShadowfax(
-          shadowfaxBatch.map((s) => s.official_tracking_id || '').filter(Boolean)
+        const bulkCall = bulkTrackShadowfax(
+          shadowfaxBatch.map((s) => s.official_tracking_id || '').filter(Boolean),
+          { timeoutMs: Math.min(10_000, Math.max(1_000, getHardRemainingMs() - 2_000)) }
         );
-        bulkTrackSucceeded = bulkMap.size > 0;
+        const racedBulk = await raceWithHardDeadline(bulkCall, getHardRemainingMs());
+        if (racedBulk.timedOut) {
+          budgetExhausted = true;
+          pushError({
+            scope: 'shadowfax_direct',
+            error: 'Shadowfax bulk_track reached cron hard deadline',
+          });
+        } else if (racedBulk.value) {
+          bulkMap = racedBulk.value;
+          bulkTrackSucceeded = bulkMap.size > 0;
+        }
       } catch (err: any) {
         console.error('[CRON] Shadowfax bulkTrack failed:', err?.message || err);
         pushError({
@@ -366,7 +410,7 @@ export async function GET(req: NextRequest) {
       const shadowfaxTargets = shadowfaxBatch.filter((shipment) => {
         const awbKey = (shipment.official_tracking_id || '').trim().toUpperCase();
         if (awbKey && bulkMap.has(awbKey)) return true;
-        if (!bulkTrackSucceeded && singleFallbacksUsed < SHADOWFAX_SINGLE_FALLBACK_LIMIT) {
+        if (!bulkTrackSucceeded && !budgetExhausted && singleFallbacksUsed < SHADOWFAX_SINGLE_FALLBACK_LIMIT) {
           singleFallbacksUsed++;
           return true;
         }
@@ -378,6 +422,7 @@ export async function GET(req: NextRequest) {
           shadowfaxTargets,
           CARRIER_CONCURRENCY,
           () => hasBudget(),
+          getHardRemainingMs,
           async (shipment) => {
             const awbKey = (shipment.official_tracking_id || '').trim().toUpperCase();
             const prefetched = awbKey ? bulkMap.get(awbKey) : undefined;
@@ -419,6 +464,7 @@ export async function GET(req: NextRequest) {
         trackingMoreBatch,
         TRACKINGMORE_CONCURRENCY,
         () => hasBudget(),
+        getHardRemainingMs,
         async (shipment) => {
           trackingMoreStats.processed++;
           try {
