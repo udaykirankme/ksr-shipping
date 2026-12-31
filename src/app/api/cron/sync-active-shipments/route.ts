@@ -13,7 +13,7 @@ const CARRIER_CONCURRENCY = 5;
 const TRACKINGMORE_CONCURRENCY = 3;
 
 const DELHIVERY_BATCH_LIMIT = 20;
-const SHADOWFAX_BATCH_LIMIT = 50; // Fits within 1 bulk_track API call (max 50 AWBs)
+const SHADOWFAX_BATCH_LIMIT = 150; // Up to 3 bulk_track API calls (50 AWBs per call)
 const SHADOWFAX_CANCELLED_CHECK_LIMIT = 100; // Up to 2 bulk_track calls to detect active AWBs on stale Cancelled rows
 const SHADOWFAX_CANCELLED_SYNC_LIMIT = 50; // Cap DB transactions per run to stay well under 60s
 const SHADOWFAX_SINGLE_FALLBACK_LIMIT = 5;
@@ -400,10 +400,13 @@ export async function GET(req: NextRequest) {
       let bulkTrackSucceeded = false;
 
       try {
-        const bulkCall = bulkTrackShadowfax(
-          shadowfaxBatch.map((s) => s.official_tracking_id || '').filter(Boolean),
-          { timeoutMs: Math.min(10_000, Math.max(1_000, getHardRemainingMs() - 2_000)) }
+        const sfxAwbs = shadowfaxBatch.map((s) => s.official_tracking_id || '').filter(Boolean);
+        const chunkCount = Math.max(1, Math.ceil(sfxAwbs.length / 50));
+        const perChunkTimeoutMs = Math.min(
+          8_000,
+          Math.max(2_000, Math.floor((getHardRemainingMs() - 4_000) / chunkCount))
         );
+        const bulkCall = bulkTrackShadowfax(sfxAwbs, { timeoutMs: perChunkTimeoutMs });
         const racedBulk = await raceWithHardDeadline(bulkCall, getHardRemainingMs());
         if (racedBulk.timedOut) {
           budgetExhausted = true;
