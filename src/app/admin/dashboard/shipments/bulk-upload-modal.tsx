@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import * as XLSX from "xlsx";
 import {
   AlertTriangle,
@@ -45,7 +46,7 @@ interface PreviewRowItem {
 }
 
 const SAMPLE_OFFICIAL_ID = "REPLACE-SAMPLE-AWB-001";
-const CLIENT_UPLOAD_CHUNK_SIZE = 25;
+const CLIENT_UPLOAD_CHUNK_SIZE = 50;
 
 function pad2(n: number): string {
   return String(n).padStart(2, "0");
@@ -511,16 +512,16 @@ export function BulkUploadModal({ open, onClose, onImported }: BulkUploadModalPr
     XLSX.writeFile(wb, `KSR-Bulk-Import-Results-${todayStr}.xlsx`);
   };
 
-  if (!open) return null;
+  if (!open || typeof document === "undefined") return null;
 
-  return (
+  return createPortal(
     <div
-      className="fixed inset-0 z-[100] flex items-center justify-center p-3 sm:p-6 bg-black/50 backdrop-blur-xs animate-in fade-in duration-150"
+      className="fixed inset-0 z-[200] flex items-center justify-center p-4 sm:p-6 bg-black/50 backdrop-blur-xs animate-in fade-in duration-150"
       role="dialog"
       aria-modal="true"
       aria-labelledby="bulk-upload-modal-title"
     >
-      <div className="bg-white rounded-3xl shadow-2xl border border-orange-100 w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden">
+      <div className="bg-white rounded-3xl shadow-2xl border border-orange-100 w-full max-w-5xl max-h-[88vh] flex flex-col overflow-hidden">
         {/* Header */}
         <div className="px-5 sm:px-6 py-4 bg-gradient-to-r from-orange-50/90 via-amber-50/50 to-white border-b border-orange-100 flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
@@ -930,6 +931,7 @@ export function BulkUploadModal({ open, onClose, onImported }: BulkUploadModalPr
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

@@ -1151,41 +1151,38 @@ router.post('/shipments/bulk', async (req, res) => {
       });
     }
 
-    const enabledServices = await prisma.service.findMany({
-      where: { is_enabled: true },
-      select: { slug: true, name: true },
-    });
-
     const candidateOfficialIds = Array.from(
       new Set(
-        rawRows
-          .flatMap((row: any) => {
-            const rawId =
-              row && typeof row.official_tracking_id === 'string'
-                ? row.official_tracking_id.trim()
-                : row?.official_tracking_id !== undefined && row?.official_tracking_id !== null
-                  ? String(row.official_tracking_id).trim()
-                  : '';
-            return rawId ? [rawId, rawId.toUpperCase(), rawId.toLowerCase()] : [];
-          })
+        rawRows.flatMap((row: any) => {
+          const rawId =
+            row && typeof row.official_tracking_id === 'string'
+              ? row.official_tracking_id.trim()
+              : row?.official_tracking_id !== undefined && row?.official_tracking_id !== null
+                ? String(row.official_tracking_id).trim()
+                : '';
+          return rawId ? [rawId, rawId.toUpperCase(), rawId.toLowerCase()] : [];
+        })
       )
     );
 
-    const existingOfficialRows =
+    const [enabledServices, existingOfficialRows, candidatePendingRows] = await Promise.all([
+      prisma.service.findMany({
+        where: { is_enabled: true },
+        select: { slug: true, name: true },
+      }),
       candidateOfficialIds.length > 0
-        ? await prisma.shipment.findMany({
+        ? prisma.shipment.findMany({
             where: { official_tracking_id: { in: candidateOfficialIds } },
             select: { official_tracking_id: true },
           })
-        : [];
-
-    const candidatePendingRows =
+        : Promise.resolve([] as Array<{ official_tracking_id: string | null }>),
       candidateOfficialIds.length > 0
-        ? await prisma.pendingWebhookEvent.findMany({
+        ? prisma.pendingWebhookEvent.findMany({
             where: { official_tracking_id: { in: candidateOfficialIds } },
             select: { official_tracking_id: true },
           })
-        : [];
+        : Promise.resolve([] as Array<{ official_tracking_id: string }>),
+    ]);
     const pendingWebhookAwbs = new Set<string>(
       candidatePendingRows
         .map((r) => (r.official_tracking_id || '').trim().toUpperCase())
@@ -1350,45 +1347,257 @@ router.post('/shipments/bulk', async (req, res) => {
     const fastJobs = validatedJobs.filter((j) => j.mode !== 'trackingmore');
     const trackingMoreJobs = validatedJobs.filter((j) => j.mode === 'trackingmore');
 
-    if (fastJobs.length > 0) {
-      const insertConcurrency = 6;
-      let cursor = 0;
-      const workers = Array.from(
-        { length: Math.min(insertConcurrency, fastJobs.length) },
-        async () => {
-          while (true) {
-            const idx = cursor++;
-            if (idx >= fastJobs.length) return;
-            const job = fastJobs[idx];
-            if (Date.now() - bulkStartedAt >= 38_000) {
-              errors.push({
-                rowIndex: job.rowIndex,
-                official_tracking_id: job.norm.official_tracking_id,
-                error: 'Batch time budget reached; please re-upload remaining rows',
-              });
-              continue;
+    const runPerRowFallback = async () => {
+      if (fastJobs.length > 0) {
+        const insertConcurrency = 6;
+        let cursor = 0;
+        const workers = Array.from(
+          { length: Math.min(insertConcurrency, fastJobs.length) },
+          async () => {
+            while (true) {
+              const idx = cursor++;
+              if (idx >= fastJobs.length) return;
+              const job = fastJobs[idx];
+              if (Date.now() - bulkStartedAt >= 38_000) {
+                errors.push({
+                  rowIndex: job.rowIndex,
+                  official_tracking_id: job.norm.official_tracking_id,
+                  error: 'Batch time budget reached; please re-upload remaining rows',
+                });
+                continue;
+              }
+              await createJobShipment(job);
             }
-            await createJobShipment(job);
+          }
+        );
+        await Promise.all(workers);
+      }
+
+      for (let i = 0; i < trackingMoreJobs.length; i++) {
+        const job = trackingMoreJobs[i];
+        if (Date.now() - bulkStartedAt >= 38_000) {
+          errors.push({
+            rowIndex: job.rowIndex,
+            official_tracking_id: job.norm.official_tracking_id,
+            error: 'Batch time budget reached; please re-upload remaining rows',
+          });
+          continue;
+        }
+        if (i > 0) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        await createJobShipment(job);
+      }
+    };
+
+    if (validatedJobs.length > 0) {
+      let batchInserted = false;
+      try {
+        // Generate unique IDs and KSR tracking numbers upfront, checking DB for collisions in 1 query
+        const trackingIds: string[] = [];
+        for (let i = 0; i < validatedJobs.length; i++) {
+          let tid = await generateTrackingId();
+          let draws = 0;
+          while (reservedTrackingIds.has(tid) && draws < 10) {
+            tid = await generateTrackingId();
+            draws++;
+          }
+          reservedTrackingIds.add(tid);
+          trackingIds.push(tid);
+        }
+
+        const existingTids = await prisma.shipment.findMany({
+          where: { tracking_id: { in: trackingIds } },
+          select: { tracking_id: true },
+        });
+        if (existingTids.length > 0) {
+          const collidingSet = new Set(existingTids.map((r) => r.tracking_id));
+          for (let i = 0; i < trackingIds.length; i++) {
+            if (collidingSet.has(trackingIds[i])) {
+              let nextTid = await generateTrackingId();
+              let draws = 0;
+              while ((reservedTrackingIds.has(nextTid) || collidingSet.has(nextTid)) && draws < 10) {
+                nextTid = await generateTrackingId();
+                draws++;
+              }
+              reservedTrackingIds.add(nextTid);
+              trackingIds[i] = nextTid;
+            }
           }
         }
-      );
-      await Promise.all(workers);
-    }
 
-    for (let i = 0; i < trackingMoreJobs.length; i++) {
-      const job = trackingMoreJobs[i];
-      if (Date.now() - bulkStartedAt >= 38_000) {
-        errors.push({
-          rowIndex: job.rowIndex,
-          official_tracking_id: job.norm.official_tracking_id,
-          error: 'Batch time budget reached; please re-upload remaining rows',
-        });
-        continue;
+        const isInitialCancelledOrReturned = isCancelledOrReturnedStatus('Shipment Created');
+        const shipmentCreateInputs: Prisma.ShipmentCreateManyInput[] = [];
+        const historyCreateInputs: Prisma.ShipmentStatusHistoryCreateManyInput[] = [];
+        const preparedJobs: Array<{
+          job: ValidatedBulkJob;
+          shipmentId: string;
+          trackingId: string;
+        }> = [];
+
+        for (let i = 0; i < validatedJobs.length; i++) {
+          const job = validatedJobs[i];
+          const norm = job.norm;
+          const shipmentId = crypto.randomUUID();
+          const trackingId = trackingIds[i];
+          const mobile = normalizeCustomerMobile(norm.sender_phone);
+          const customerId = mobile ? cachedCustomerIds.get(mobile) ?? null : null;
+
+          shipmentCreateInputs.push({
+            id: shipmentId,
+            tracking_id: trackingId,
+            official_tracking_id: norm.official_tracking_id,
+            booked_date: norm.booked_date,
+            estimated_delivery: norm.estimated_delivery,
+            shipment_type: norm.shipment_type,
+            service: norm.service,
+            service_through: norm.service_through,
+            medium: norm.medium,
+            sender_name: norm.sender_name,
+            sender_phone: norm.sender_phone,
+            sender_city: norm.sender_city,
+            sender_email: norm.sender_email,
+            sender_address: norm.sender_address,
+            sender_state: norm.sender_state,
+            sender_pincode: norm.sender_pincode,
+            sender_country: norm.sender_country,
+            receiver_name: norm.receiver_name,
+            receiver_phone: norm.receiver_phone,
+            receiver_city: norm.receiver_city,
+            receiver_pincode: norm.receiver_pincode,
+            receiver_email: norm.receiver_email,
+            receiver_address: norm.receiver_address,
+            receiver_state: norm.receiver_state,
+            receiver_country: norm.receiver_country,
+            origin: norm.origin,
+            destination: norm.destination,
+            weight: norm.weight,
+            num_packages: norm.num_packages,
+            paid_amount: norm.paid_amount,
+            received_amount: norm.received_amount,
+            miscellaneous_charges: norm.miscellaneous_charges,
+            profit: isInitialCancelledOrReturned ? 0 : norm.profit,
+            profit_decision: isInitialCancelledOrReturned ? 'zero' : null,
+            description: norm.description,
+            internal_notes: norm.internal_notes,
+            tracking_type: 'manual',
+            current_status: 'Shipment Created',
+            customer_id: customerId,
+          });
+
+          historyCreateInputs.push({
+            shipment_id: shipmentId,
+            status: 'Shipment Created',
+            location: norm.origin || null,
+            occurred_at: norm.booked_date,
+            updated_by: adminUserId,
+            note: 'Shipment created',
+          });
+
+          preparedJobs.push({ job, shipmentId, trackingId });
+        }
+
+        // Single atomic SQL bulk insert for shipments + initial status history (2 queries total)
+        await prisma.$transaction([
+          prisma.shipment.createMany({ data: shipmentCreateInputs }),
+          prisma.shipmentStatusHistory.createMany({ data: historyCreateInputs }),
+        ]);
+
+        batchInserted = true;
+
+        // Post-insert replay for any matching pre-queued PendingWebhookEvent rows
+        for (let i = 0; i < preparedJobs.length; i++) {
+          const { job, shipmentId, trackingId } = preparedJobs[i];
+          const officialUpper = job.norm.official_tracking_id.trim().toUpperCase();
+          let trackingWarning: string | undefined;
+
+          if (pendingWebhookAwbs.has(officialUpper)) {
+            try {
+              const pendingEvents = await prisma.pendingWebhookEvent.findMany({
+                where: { official_tracking_id: { equals: job.norm.official_tracking_id, mode: 'insensitive' } },
+                orderBy: { created_at: 'asc' },
+              });
+              if (pendingEvents.length > 0) {
+                const { extractWebhookFieldsFromPending, processWebhookEventCore } = await import('./webhooks');
+                for (const pending of pendingEvents) {
+                  try {
+                    const payload = pending.payload as any;
+                    const {
+                      eventStatus,
+                      eventLocation,
+                      eventTimeStr,
+                      eventCustomerUpdate,
+                      estimatedDeliveryStr,
+                    } = extractWebhookFieldsFromPending(pending.provider, payload);
+                    if (eventStatus) {
+                      const replayRes = await processWebhookEventCore(
+                        job.norm.official_tracking_id,
+                        pending.provider,
+                        eventStatus,
+                        eventLocation,
+                        eventTimeStr,
+                        eventCustomerUpdate,
+                        estimatedDeliveryStr,
+                        payload
+                      );
+                      if (replayRes.status >= 200 && replayRes.status < 300) {
+                        await prisma.pendingWebhookEvent.delete({ where: { id: pending.id } });
+                      }
+                    }
+                  } catch (e) {
+                    console.error(`[Bulk Upload] Pending webhook replay failed for ${pending.id}:`, e);
+                  }
+                }
+              }
+            } catch (pendingErr) {
+              console.warn(`[Bulk Upload] Pending webhook lookup failed for ${job.norm.official_tracking_id}:`, pendingErr);
+            }
+          }
+
+          // Strict credit protection: only trackingmore mode calls registerAndSyncTrackingMore
+          if (job.mode === 'trackingmore') {
+            try {
+              if (i > 0) {
+                await new Promise((resolve) => setTimeout(resolve, 100));
+              }
+              const syncResult = await registerAndSyncTrackingMore(shipmentId);
+              if (syncResult && (!syncResult.success || (syncResult.skipped && syncResult.reason))) {
+                trackingWarning =
+                  syncResult.reason || 'TrackingMore registration did not complete immediately.';
+              }
+            } catch (tmErr: any) {
+              trackingWarning = tmErr?.message || 'TrackingMore registration failed.';
+              console.warn(`[Admin Bulk Shipment] TrackingMore warning for ${trackingId}:`, trackingWarning);
+            }
+          }
+
+          const createdIdx =
+            created.push({
+              rowIndex: job.rowIndex,
+              tracking_id: trackingId,
+              official_tracking_id: job.norm.official_tracking_id,
+              service: job.norm.service,
+              ...(trackingWarning ? { tracking_warning: trackingWarning } : {}),
+            }) - 1;
+
+          if (job.mode === 'shadowfax_direct') {
+            shadowfaxSyncQueue.push({
+              createdIdx,
+              shipmentId,
+              officialAwb: job.norm.official_tracking_id.trim(),
+            });
+          }
+        }
+      } catch (bulkCreateErr: any) {
+        console.warn(
+          '[Bulk Upload] Batch createMany fell back to per-row insert:',
+          bulkCreateErr?.message || bulkCreateErr
+        );
       }
-      if (i > 0) {
-        await new Promise((resolve) => setTimeout(resolve, 100));
+
+      if (!batchInserted) {
+        await runPerRowFallback();
       }
-      await createJobShipment(job);
     }
 
     created.sort((a, b) => a.rowIndex - b.rowIndex);
