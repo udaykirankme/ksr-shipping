@@ -541,6 +541,38 @@ export function validateAndNormalizeBulkRow(
     }
   }
 
+  if (official_tracking_id.length > 100) errors.push('official_tracking_id max 100 characters');
+  if (service_through.length > 50) errors.push('service_through max 50 characters');
+  if (sender_name.length > 100) errors.push('sender_name max 100 characters');
+  if (sender_city.length > 100) errors.push('sender_city max 100 characters');
+  if (receiver_name.length > 100) errors.push('receiver_name max 100 characters');
+  if (receiver_city.length > 100) errors.push('receiver_city max 100 characters');
+  if (receiver_pincode && receiver_pincode.length > 20) errors.push('receiver_pincode max 20 characters');
+
+  const sender_email = cleanOptionalString(raw.sender_email);
+  const sender_address = cleanOptionalString(raw.sender_address);
+  const sender_state = cleanOptionalString(raw.sender_state);
+  const sender_pincode = cleanOptionalString(raw.sender_pincode);
+  const sender_country = cleanOptionalString(raw.sender_country);
+  const receiver_email = cleanOptionalString(raw.receiver_email);
+  const receiver_address = cleanOptionalString(raw.receiver_address);
+  const receiver_state = cleanOptionalString(raw.receiver_state);
+  const receiver_country = cleanOptionalString(raw.receiver_country);
+  const origin = cleanOptionalString(raw.origin);
+  const destination = cleanOptionalString(raw.destination);
+
+  if (sender_email && sender_email.length > 150) errors.push('sender_email max 150 characters');
+  if (sender_address && sender_address.length > 255) errors.push('sender_address max 255 characters');
+  if (sender_state && sender_state.length > 100) errors.push('sender_state max 100 characters');
+  if (sender_pincode && sender_pincode.length > 20) errors.push('sender_pincode max 20 characters');
+  if (sender_country && sender_country.length > 100) errors.push('sender_country max 100 characters');
+  if (receiver_email && receiver_email.length > 150) errors.push('receiver_email max 150 characters');
+  if (receiver_address && receiver_address.length > 255) errors.push('receiver_address max 255 characters');
+  if (receiver_state && receiver_state.length > 100) errors.push('receiver_state max 100 characters');
+  if (receiver_country && receiver_country.length > 100) errors.push('receiver_country max 100 characters');
+  if (origin && origin.length > 150) errors.push('origin max 150 characters');
+  if (destination && destination.length > 150) errors.push('destination max 150 characters');
+
   if (errors.length > 0 || !bookedDate || !eddDate || weightNum === null || numPkgRaw === null || paidNum === null || receivedNum === null || miscNum === null) {
     return { valid: false, errors };
   }
@@ -561,21 +593,21 @@ export function validateAndNormalizeBulkRow(
       sender_name,
       sender_phone,
       sender_city,
-      sender_email: cleanOptionalString(raw.sender_email),
-      sender_address: cleanOptionalString(raw.sender_address),
-      sender_state: cleanOptionalString(raw.sender_state),
-      sender_pincode: cleanOptionalString(raw.sender_pincode),
-      sender_country: cleanOptionalString(raw.sender_country),
+      sender_email,
+      sender_address,
+      sender_state,
+      sender_pincode,
+      sender_country,
       receiver_name,
       receiver_phone,
       receiver_city,
       receiver_pincode,
-      receiver_email: cleanOptionalString(raw.receiver_email),
-      receiver_address: cleanOptionalString(raw.receiver_address),
-      receiver_state: cleanOptionalString(raw.receiver_state),
-      receiver_country: cleanOptionalString(raw.receiver_country),
-      origin: cleanOptionalString(raw.origin),
-      destination: cleanOptionalString(raw.destination),
+      receiver_email,
+      receiver_address,
+      receiver_state,
+      receiver_country,
+      origin,
+      destination,
       weight: weightNum,
       num_packages: numPkgRaw,
       paid_amount: paidNum,

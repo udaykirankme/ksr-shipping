@@ -45,7 +45,7 @@ interface PreviewRowItem {
 }
 
 const SAMPLE_OFFICIAL_ID = "REPLACE-SAMPLE-AWB-001";
-const CLIENT_UPLOAD_CHUNK_SIZE = 50;
+const CLIENT_UPLOAD_CHUNK_SIZE = 25;
 
 function pad2(n: number): string {
   return String(n).padStart(2, "0");

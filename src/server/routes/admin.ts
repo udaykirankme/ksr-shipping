@@ -47,6 +47,7 @@ import {
 import { syncTracking } from '@/lib/courier/sync';
 import { bulkTrackShadowfax } from '@/lib/courier/providers/shadowfax';
 import { TrackingResponse } from '@/lib/courier/types';
+import { registerBackgroundTask } from '@/lib/background-tasks';
 import {
   TRACKING_ALERT_SETTING_KEYS,
   evaluateTrackingAlert,
@@ -966,6 +967,7 @@ async function persistShipmentWithSideEffects(params: {
       const createShipmentOp = prisma.shipment.create({
         data: {
           ...data,
+          ...(medium ? { medium } : {}),
           tracking_id,
           history: {
             create: {
@@ -1001,12 +1003,7 @@ async function persistShipmentWithSideEffects(params: {
         shipment = await createShipmentOp;
       }
 
-      if (medium && shipment?.id) {
-        await prisma.$executeRawUnsafe(
-          'UPDATE "shipments" SET "medium" = $1 WHERE "id" = $2::uuid',
-          medium,
-          shipment.id
-        );
+      if (medium && shipment && !shipment.medium) {
         shipment.medium = medium;
       }
 
@@ -1209,7 +1206,13 @@ router.post('/shipments/bulk', async (req, res) => {
     const reservedTrackingIds = new Set<string>();
     const adminUserId = (req as any).user?.id || null;
     const bulkStartedAt = Date.now();
-    let trackingMoreCallCount = 0;
+
+    interface ValidatedBulkJob {
+      rowIndex: number;
+      norm: NonNullable<ReturnType<typeof validateAndNormalizeBulkRow>['normalized']>;
+      mode: ReturnType<typeof getTrackingMode>;
+    }
+    const validatedJobs: ValidatedBulkJob[] = [];
 
     for (let idx = 0; idx < rawRows.length; idx++) {
       const rawRow = rawRows[idx] && typeof rawRows[idx] === 'object' ? rawRows[idx] : {};
@@ -1237,13 +1240,33 @@ router.post('/shipments/bulk', async (req, res) => {
         continue;
       }
 
-      const norm = validation.normalized;
-      const isInitialCancelledOrReturned = isCancelledOrReturnedStatus('Shipment Created');
-      const mode = getTrackingMode(norm.service);
-      if (mode === 'trackingmore' && trackingMoreCallCount > 0) {
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
+      validatedJobs.push({
+        rowIndex,
+        norm: validation.normalized,
+        mode: getTrackingMode(validation.normalized.service),
+      });
+    }
 
+    // Pre-resolve unique customer mobiles once so concurrent inserts share customer_id without contention
+    for (const job of validatedJobs) {
+      const mobile = normalizeCustomerMobile(job.norm.sender_phone);
+      if (!mobile || cachedCustomerIds.has(mobile)) continue;
+      const linkedId = await upsertAndLinkCustomerForShipment({
+        sender_name: job.norm.sender_name,
+        sender_phone: job.norm.sender_phone,
+        sender_city: job.norm.sender_city,
+        sender_email: job.norm.sender_email,
+        sender_address: job.norm.sender_address,
+        sender_pincode: job.norm.sender_pincode,
+      });
+      if (linkedId) {
+        cachedCustomerIds.set(mobile, linkedId);
+      }
+    }
+
+    const createJobShipment = async (job: ValidatedBulkJob) => {
+      const { rowIndex, norm, mode } = job;
+      const isInitialCancelledOrReturned = isCancelledOrReturnedStatus('Shipment Created');
       try {
         const { shipment, trackingWarning } = await persistShipmentWithSideEffects({
           shipmentData: {
@@ -1293,10 +1316,6 @@ router.post('/shipments/bulk', async (req, res) => {
           deferShadowfaxSync: true,
         });
 
-        if (mode === 'trackingmore') {
-          trackingMoreCallCount++;
-        }
-
         const createdIdx =
           created.push({
             rowIndex,
@@ -1326,19 +1345,71 @@ router.post('/shipments/bulk', async (req, res) => {
           error: msg,
         });
       }
+    };
+
+    const fastJobs = validatedJobs.filter((j) => j.mode !== 'trackingmore');
+    const trackingMoreJobs = validatedJobs.filter((j) => j.mode === 'trackingmore');
+
+    if (fastJobs.length > 0) {
+      const insertConcurrency = 6;
+      let cursor = 0;
+      const workers = Array.from(
+        { length: Math.min(insertConcurrency, fastJobs.length) },
+        async () => {
+          while (true) {
+            const idx = cursor++;
+            if (idx >= fastJobs.length) return;
+            const job = fastJobs[idx];
+            if (Date.now() - bulkStartedAt >= 38_000) {
+              errors.push({
+                rowIndex: job.rowIndex,
+                official_tracking_id: job.norm.official_tracking_id,
+                error: 'Batch time budget reached; please re-upload remaining rows',
+              });
+              continue;
+            }
+            await createJobShipment(job);
+          }
+        }
+      );
+      await Promise.all(workers);
     }
 
-    // Batch-sync newly created shadowfax_direct shipments via bulk_track API inside safe budget (zero TrackingMore calls)
+    for (let i = 0; i < trackingMoreJobs.length; i++) {
+      const job = trackingMoreJobs[i];
+      if (Date.now() - bulkStartedAt >= 38_000) {
+        errors.push({
+          rowIndex: job.rowIndex,
+          official_tracking_id: job.norm.official_tracking_id,
+          error: 'Batch time budget reached; please re-upload remaining rows',
+        });
+        continue;
+      }
+      if (i > 0) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      await createJobShipment(job);
+    }
+
+    created.sort((a, b) => a.rowIndex - b.rowIndex);
+    errors.sort((a, b) => a.rowIndex - b.rowIndex);
+
+    // Batch-sync newly created shadowfax_direct shipments via bulk_track API (zero TrackingMore calls).
+    // Offload to Next.js after() when x-internal-request-id is available so HTTP response returns immediately.
     if (shadowfaxSyncQueue.length > 0 && Boolean((process.env.SHADOWFAX_API_TOKEN || '').trim())) {
-      const remainingBeforeBulkMs = 42_000 - (Date.now() - bulkStartedAt);
-      if (remainingBeforeBulkMs > 4_000) {
+      const syncJobsCopy = shadowfaxSyncQueue.map((j) => ({
+        shipmentId: j.shipmentId,
+        officialAwb: j.officialAwb,
+      }));
+      const runShadowfaxPostSync = async (maxDurationMs: number) => {
+        const syncStart = Date.now();
         let shadowfaxBulkMap = new Map<string, TrackingResponse>();
         try {
-          const sfxAwbs = shadowfaxSyncQueue.map((j) => j.officialAwb).filter(Boolean);
+          const sfxAwbs = syncJobsCopy.map((j) => j.officialAwb).filter(Boolean);
           const chunkCount = Math.max(1, Math.ceil(sfxAwbs.length / 50));
           const perChunkTimeoutMs = Math.min(
             8_000,
-            Math.max(2_000, Math.floor((remainingBeforeBulkMs - 2_000) / chunkCount))
+            Math.max(2_000, Math.floor((maxDurationMs - 2_000) / chunkCount))
           );
           shadowfaxBulkMap = await bulkTrackShadowfax(sfxAwbs, { timeoutMs: perChunkTimeoutMs });
         } catch (bulkErr: any) {
@@ -1352,25 +1423,40 @@ router.post('/shipments/bulk', async (req, res) => {
           const syncConcurrency = 4;
           let cursor = 0;
           const workers = Array.from(
-            { length: Math.min(syncConcurrency, shadowfaxSyncQueue.length) },
+            { length: Math.min(syncConcurrency, syncJobsCopy.length) },
             async () => {
               while (true) {
-                if (Date.now() - bulkStartedAt >= 46_000) return;
+                if (Date.now() - syncStart >= maxDurationMs) return;
                 const idx = cursor++;
-                if (idx >= shadowfaxSyncQueue.length) return;
-                const job = shadowfaxSyncQueue[idx];
+                if (idx >= syncJobsCopy.length) return;
+                const job = syncJobsCopy[idx];
                 const prefetched = shadowfaxBulkMap.get(job.officialAwb.trim().toUpperCase());
                 if (!prefetched) continue;
                 try {
                   await syncTracking(job.shipmentId, { prefetchedTrackingData: prefetched });
                 } catch (syncErr: any) {
-                  created[job.createdIdx].tracking_warning =
-                    syncErr?.message || 'Initial Shadowfax sync deferred to cron';
+                  console.warn(
+                    `[Bulk Upload] Shadowfax sync deferred for ${job.officialAwb}:`,
+                    syncErr?.message || syncErr
+                  );
                 }
               }
             }
           );
           await Promise.all(workers);
+        }
+      };
+
+      const requestId = req.headers['x-internal-request-id'] as string | undefined;
+      if (requestId) {
+        registerBackgroundTask(requestId, async () => {
+          await runShadowfaxPostSync(25_000);
+          safeRevalidateShipments();
+        });
+      } else {
+        const remainingBeforeBulkMs = 42_000 - (Date.now() - bulkStartedAt);
+        if (remainingBeforeBulkMs > 4_000) {
+          await runShadowfaxPostSync(remainingBeforeBulkMs);
         }
       }
     }
