@@ -45,6 +45,7 @@ interface PreviewRowItem {
 }
 
 const SAMPLE_OFFICIAL_ID = "REPLACE-SAMPLE-AWB-001";
+const CLIENT_UPLOAD_CHUNK_SIZE = 50;
 
 function pad2(n: number): string {
   return String(n).padStart(2, "0");
@@ -134,6 +135,7 @@ export function BulkUploadModal({ open, onClose, onImported }: BulkUploadModalPr
   const [isDragging, setIsDragging] = useState(false);
 
   const [importing, setImporting] = useState(false);
+  const [importProgress, setImportProgress] = useState("");
   const [submitError, setSubmitError] = useState("");
   const [uploadResult, setUploadResult] = useState<BulkUploadResult | null>(null);
 
@@ -200,6 +202,7 @@ export function BulkUploadModal({ open, onClose, onImported }: BulkUploadModalPr
     setFileName("");
     setParseError("");
     setRawRows([]);
+    setImportProgress("");
     setSubmitError("");
     setUploadResult(null);
     if (fileInputRef.current) {
@@ -403,19 +406,46 @@ export function BulkUploadModal({ open, onClose, onImported }: BulkUploadModalPr
   const handleImportValidRows = async () => {
     if (importing || validPreviewRows.length === 0) return;
     setImporting(true);
+    setImportProgress("");
     setSubmitError("");
 
-    try {
-      const payloadRows = validPreviewRows.map((item) => ({
-        ...item.raw,
-        rowIndex: item.rowIndex,
-      }));
-      const result = await shipmentService.bulkCreateShipments(payloadRows);
-      setUploadResult(result);
+    const payloadRows = validPreviewRows.map((item) => ({
+      ...item.raw,
+      rowIndex: item.rowIndex,
+    }));
 
-      if (result.createdCount > 0) {
+    const aggregated: BulkUploadResult = {
+      total: payloadRows.length,
+      createdCount: 0,
+      failedCount: 0,
+      created: [],
+      errors: [],
+    };
+
+    try {
+      const totalChunks = Math.ceil(payloadRows.length / CLIENT_UPLOAD_CHUNK_SIZE);
+
+      for (let i = 0; i < payloadRows.length; i += CLIENT_UPLOAD_CHUNK_SIZE) {
+        const chunkIndex = Math.floor(i / CLIENT_UPLOAD_CHUNK_SIZE) + 1;
+        const chunk = payloadRows.slice(i, i + CLIENT_UPLOAD_CHUNK_SIZE);
+        setImportProgress(
+          totalChunks > 1
+            ? `Batch ${chunkIndex}/${totalChunks} (${Math.min(i + chunk.length, payloadRows.length)}/${payloadRows.length})`
+            : `${payloadRows.length}`
+        );
+
+        const chunkResult = await shipmentService.bulkCreateShipments(chunk);
+        aggregated.createdCount += chunkResult.createdCount;
+        aggregated.failedCount += chunkResult.failedCount;
+        aggregated.created.push(...chunkResult.created);
+        aggregated.errors.push(...chunkResult.errors);
+      }
+
+      setUploadResult(aggregated);
+
+      if (aggregated.createdCount > 0) {
         toast.success(
-          `Imported ${result.createdCount} shipment${result.createdCount === 1 ? "" : "s"} cleanly.`
+          `Imported ${aggregated.createdCount} shipment${aggregated.createdCount === 1 ? "" : "s"} cleanly.`
         );
         try {
           sessionStorage.setItem("ksr_shipments_need_refresh", "true");
@@ -428,11 +458,22 @@ export function BulkUploadModal({ open, onClose, onImported }: BulkUploadModalPr
         toast.error("No shipments were created. Review the row errors below.");
       }
     } catch (err: unknown) {
+      if (aggregated.createdCount > 0) {
+        setUploadResult(aggregated);
+        try {
+          sessionStorage.setItem("ksr_shipments_need_refresh", "true");
+          window.dispatchEvent(new CustomEvent("ksr-shipment-updated"));
+        } catch {
+          // Ignore storage errors
+        }
+        await onImported();
+      }
       setSubmitError(
         err instanceof Error ? err.message : "Bulk import request failed."
       );
     } finally {
       setImporting(false);
+      setImportProgress("");
     }
   };
 
@@ -881,7 +922,7 @@ export function BulkUploadModal({ open, onClose, onImported }: BulkUploadModalPr
                 >
                   <Upload className="w-4 h-4" />
                   {importing
-                    ? `Importing ${validPreviewRows.length}...`
+                    ? `Importing ${importProgress || `${validPreviewRows.length}`}...`
                     : `Import Valid Rows (${validPreviewRows.length})`}
                 </Button>
               </div>

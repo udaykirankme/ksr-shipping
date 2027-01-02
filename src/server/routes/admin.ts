@@ -899,6 +899,9 @@ async function persistShipmentWithSideEffects(params: {
   reservedTrackingIds?: Set<string>;
   skipRevalidate?: boolean;
   swallowTrackingMoreErrors?: boolean;
+  cachedCustomerIds?: Map<string, string>;
+  pendingWebhookAwbs?: Set<string>;
+  deferShadowfaxSync?: boolean;
 }): Promise<{
   shipment: any;
   trackingWarning?: string;
@@ -911,22 +914,37 @@ async function persistShipmentWithSideEffects(params: {
     reservedTrackingIds,
     skipRevalidate = false,
     swallowTrackingMoreErrors = false,
+    cachedCustomerIds,
+    pendingWebhookAwbs,
+    deferShadowfaxSync = false,
   } = params;
 
   const data = { ...shipmentData };
   delete data.customer_id;
   delete data.customer;
 
-  const linkedCustomerId = await upsertAndLinkCustomerForShipment({
-    sender_name: data.sender_name,
-    sender_phone: data.sender_phone,
-    sender_city: data.sender_city,
-    sender_email: data.sender_email,
-    sender_address: data.sender_address,
-    sender_pincode: data.sender_pincode,
-  });
-  if (linkedCustomerId) {
-    data.customer_id = linkedCustomerId;
+  const normalizedBatchMobile = cachedCustomerIds
+    ? normalizeCustomerMobile(typeof data.sender_phone === 'string' ? data.sender_phone : null)
+    : null;
+  const cachedCustomerId = normalizedBatchMobile ? cachedCustomerIds?.get(normalizedBatchMobile) : undefined;
+
+  if (cachedCustomerId) {
+    data.customer_id = cachedCustomerId;
+  } else {
+    const linkedCustomerId = await upsertAndLinkCustomerForShipment({
+      sender_name: data.sender_name,
+      sender_phone: data.sender_phone,
+      sender_city: data.sender_city,
+      sender_email: data.sender_email,
+      sender_address: data.sender_address,
+      sender_pincode: data.sender_pincode,
+    });
+    if (linkedCustomerId) {
+      data.customer_id = linkedCustomerId;
+      if (normalizedBatchMobile && cachedCustomerIds) {
+        cachedCustomerIds.set(normalizedBatchMobile, linkedCustomerId);
+      }
+    }
   }
 
   let shipment: any;
@@ -1006,7 +1024,12 @@ async function persistShipmentWithSideEffects(params: {
   }
 
   // Replay pending webhooks if any arrived before shipment creation
-  if (shipment && shipment.official_tracking_id) {
+  const normalizedOfficialKey = (shipment?.official_tracking_id || '').trim().toUpperCase();
+  const shouldCheckPendingWebhooks =
+    Boolean(shipment && shipment.official_tracking_id) &&
+    (!pendingWebhookAwbs || pendingWebhookAwbs.has(normalizedOfficialKey));
+
+  if (shouldCheckPendingWebhooks && shipment && shipment.official_tracking_id) {
     try {
       const pendingEvents = await prisma.pendingWebhookEvent.findMany({
         where: { official_tracking_id: shipment.official_tracking_id },
@@ -1056,7 +1079,8 @@ async function persistShipmentWithSideEffects(params: {
   if (
     shipment &&
     shipment.official_tracking_id &&
-    getTrackingMode(shipment.service) === 'shadowfax_direct'
+    getTrackingMode(shipment.service) === 'shadowfax_direct' &&
+    !deferShadowfaxSync
   ) {
     if (process.env.SHADOWFAX_API_TOKEN?.trim()) {
       try {
@@ -1158,17 +1182,33 @@ router.post('/shipments/bulk', async (req, res) => {
           })
         : [];
 
+    const candidatePendingRows =
+      candidateOfficialIds.length > 0
+        ? await prisma.pendingWebhookEvent.findMany({
+            where: { official_tracking_id: { in: candidateOfficialIds } },
+            select: { official_tracking_id: true },
+          })
+        : [];
+    const pendingWebhookAwbs = new Set<string>(
+      candidatePendingRows
+        .map((r) => (r.official_tracking_id || '').trim().toUpperCase())
+        .filter(Boolean)
+    );
+
     const existingOfficialIds = new Set<string>(
       existingOfficialRows
         .map((r) => (r.official_tracking_id || '').trim().toUpperCase())
         .filter(Boolean)
     );
     const seenOfficialIds = new Set<string>();
+    const cachedCustomerIds = new Map<string, string>();
+    const shadowfaxSyncQueue: Array<{ createdIdx: number; shipmentId: string; officialAwb: string }> = [];
 
     const created: BulkUploadCreatedItem[] = [];
     const errors: BulkUploadErrorItem[] = [];
     const reservedTrackingIds = new Set<string>();
     const adminUserId = (req as any).user?.id || null;
+    const bulkStartedAt = Date.now();
     let trackingMoreCallCount = 0;
 
     for (let idx = 0; idx < rawRows.length; idx++) {
@@ -1248,19 +1288,31 @@ router.post('/shipments/bulk', async (req, res) => {
           reservedTrackingIds,
           skipRevalidate: true,
           swallowTrackingMoreErrors: true,
+          cachedCustomerIds,
+          pendingWebhookAwbs,
+          deferShadowfaxSync: true,
         });
 
         if (mode === 'trackingmore') {
           trackingMoreCallCount++;
         }
 
-        created.push({
-          rowIndex,
-          tracking_id: shipment.tracking_id,
-          official_tracking_id: shipment.official_tracking_id,
-          service: shipment.service,
-          ...(trackingWarning ? { tracking_warning: trackingWarning } : {}),
-        });
+        const createdIdx =
+          created.push({
+            rowIndex,
+            tracking_id: shipment.tracking_id,
+            official_tracking_id: shipment.official_tracking_id,
+            service: shipment.service,
+            ...(trackingWarning ? { tracking_warning: trackingWarning } : {}),
+          }) - 1;
+
+        if (mode === 'shadowfax_direct' && shipment.official_tracking_id) {
+          shadowfaxSyncQueue.push({
+            createdIdx,
+            shipmentId: shipment.id,
+            officialAwb: String(shipment.official_tracking_id).trim(),
+          });
+        }
       } catch (rowErr: any) {
         const msg =
           rowErr?.code === 'P2002' &&
@@ -1273,6 +1325,53 @@ router.post('/shipments/bulk', async (req, res) => {
           official_tracking_id: norm.official_tracking_id,
           error: msg,
         });
+      }
+    }
+
+    // Batch-sync newly created shadowfax_direct shipments via bulk_track API inside safe budget (zero TrackingMore calls)
+    if (shadowfaxSyncQueue.length > 0 && Boolean((process.env.SHADOWFAX_API_TOKEN || '').trim())) {
+      const remainingBeforeBulkMs = 42_000 - (Date.now() - bulkStartedAt);
+      if (remainingBeforeBulkMs > 4_000) {
+        let shadowfaxBulkMap = new Map<string, TrackingResponse>();
+        try {
+          const sfxAwbs = shadowfaxSyncQueue.map((j) => j.officialAwb).filter(Boolean);
+          const chunkCount = Math.max(1, Math.ceil(sfxAwbs.length / 50));
+          const perChunkTimeoutMs = Math.min(
+            8_000,
+            Math.max(2_000, Math.floor((remainingBeforeBulkMs - 2_000) / chunkCount))
+          );
+          shadowfaxBulkMap = await bulkTrackShadowfax(sfxAwbs, { timeoutMs: perChunkTimeoutMs });
+        } catch (bulkErr: any) {
+          console.warn(
+            '[Bulk Upload] Shadowfax bulk pre-fetch warning:',
+            bulkErr?.message || bulkErr
+          );
+        }
+
+        if (shadowfaxBulkMap.size > 0) {
+          const syncConcurrency = 4;
+          let cursor = 0;
+          const workers = Array.from(
+            { length: Math.min(syncConcurrency, shadowfaxSyncQueue.length) },
+            async () => {
+              while (true) {
+                if (Date.now() - bulkStartedAt >= 46_000) return;
+                const idx = cursor++;
+                if (idx >= shadowfaxSyncQueue.length) return;
+                const job = shadowfaxSyncQueue[idx];
+                const prefetched = shadowfaxBulkMap.get(job.officialAwb.trim().toUpperCase());
+                if (!prefetched) continue;
+                try {
+                  await syncTracking(job.shipmentId, { prefetchedTrackingData: prefetched });
+                } catch (syncErr: any) {
+                  created[job.createdIdx].tracking_warning =
+                    syncErr?.message || 'Initial Shadowfax sync deferred to cron';
+                }
+              }
+            }
+          );
+          await Promise.all(workers);
+        }
       }
     }
 

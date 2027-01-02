@@ -6,6 +6,7 @@ import crypto from 'crypto';
 import { getAndClearBackgroundTasks } from '@/lib/background-tasks';
 
 export const runtime = 'nodejs';
+export const maxDuration = 60;
 
 type RouteContext = { params: Promise<{ slug?: string[] }> };
 

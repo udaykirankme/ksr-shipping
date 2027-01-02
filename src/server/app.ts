@@ -11,6 +11,7 @@ app.set('etag', false);
 app.disable('x-powered-by');
 
 app.use(express.json({
+  limit: '5mb',
   verify: (req: express.Request & { rawBody?: Buffer }, _res, buf) => {
     req.rawBody = buf;
   }
@@ -34,9 +35,21 @@ app.use('/api/admin', adminRoutes);
 app.use('/api/webhooks', webhookRoutes);
 
  
-app.use((err: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-  console.error(err.stack);
-  res.status(500).json({ message: 'Something went wrong!' });
+app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  if (err?.type === 'entity.too.large' || err?.status === 413) {
+    return res.status(413).json({
+      success: false,
+      message: 'Request payload is too large. Please split your upload into smaller batches.',
+    });
+  }
+  if (err?.type === 'entity.parse.failed' || (err instanceof SyntaxError && (err as { status?: number })?.status === 400)) {
+    return res.status(400).json({
+      success: false,
+      message: 'Invalid JSON request body.',
+    });
+  }
+  console.error(err?.stack || err);
+  res.status(500).json({ success: false, message: 'Something went wrong!' });
 });
 
 export default app;
